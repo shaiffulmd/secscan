@@ -21,7 +21,7 @@ jobs:
           php -v
           for test_name in check test_detection test_regression test_baseline \
             test_joomla_fingerprint test_codebase_scanner test_rate_limiter \
-            test_storage test_worker_protocol; do
+            test_storage test_worker_protocol test_scanner_accuracy; do
             echo "::group::$test_name"
             php "scripts/$test_name.php"
             echo "::endgroup::"

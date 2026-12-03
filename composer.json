@@ -23,6 +23,7 @@
     "test:detection": "php scripts/test_detection.php",
     "test:joomla": "php scripts/test_joomla_fingerprint.php",
     "test:worker": "php scripts/test_worker_protocol.php",
+    "test:accuracy": "php scripts/test_scanner_accuracy.php",
     "test": "php scripts/test_regression.php"
   }
 }

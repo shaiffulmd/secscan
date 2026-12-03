@@ -155,6 +155,20 @@ Accuracy/scoring improvements: CSP no longer flags `'unsafe-inline'` when a
 nonce/hash or `'strict-dynamic'` neutralises it, and advisory `info` findings are
 weighted so they no longer unfairly cap an otherwise well-configured site's grade.
 
+Soft-404 handling: catch-all pages are compared against a normalised baseline
+(the probed path, numbers and long nonces/tokens are stripped, then word-shingle
+similarity is used, with `similar_text()` only for borderline cases). Catch-alls
+that echo the requested path no longer produce phpMyAdmin/Adminer/installer
+false positives, and the comparison now takes milliseconds instead of seconds.
+Discovery requests share one parallel, IP-pinned helper (`fetchTargetPaths()`).
+
+Legacy TLS probing: OpenSSL 3 refuses to *offer* TLS 1.0/1.1 and NULL/anonymous
+suites at its default security level, so those probes lower the client level to
+`@SECLEVEL=0`. A probe now reports "accepted" only when the negotiated protocol
+matches, "disabled" only when the server itself rejected the handshake, and
+"could not determine" when this scanner's TLS library cannot offer it (for
+example SSLv3, RC4 or 3DES on stock Ubuntu builds).
+
 ### Extended non-destructive detection
 
 A further set of checks sends a small number of crafted but **harmless** requests

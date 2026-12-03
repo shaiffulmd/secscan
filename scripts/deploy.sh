@@ -31,7 +31,7 @@ STALE_FILE="$STATE_DIR/stale-files.txt"
 LOCK_DIR="$STATE_DIR/lock"
 
 TESTS=(check test_detection test_regression test_baseline test_joomla_fingerprint
-       test_codebase_scanner test_rate_limiter test_storage test_worker_protocol)
+       test_codebase_scanner test_rate_limiter test_storage test_worker_protocol test_scanner_accuracy)
 
 # Runtime files and anything that should not be served. rsync never deletes or
 # overwrites these in the web root.

@@ -54,7 +54,7 @@ class SecurityScanner
     private array $dnsCache = [];
 
     // Soft-404 / catch-all baseline — populated by getBaseline() on first use.
-    private array $baselineProbe = ['done' => false, 'catchall' => false, 'samples' => []];
+    private array $baselineProbe = ['done' => false, 'catchall' => false, 'samples' => [], 'fingerprints' => [], 'cache' => []];
 
     // Negotiated TLS metadata captured once in checkTLS() and reused by
     // later checks to avoid TLS 1.3 / CDN false positives.
@@ -127,6 +127,9 @@ class SecurityScanner
     // Last raw socket error, populated by sslConnect() for the caller's finding.
     private int $lastSockErrno = 0;
     private string $lastSockError = '';
+    // OpenSSL error text from the last TLS attempt, used to tell a server-side
+    // rejection (alert) apart from "this scanner's TLS library cannot offer it".
+    private string $lastSslError = '';
 
     public function __construct(string $url)
     {
@@ -448,7 +451,7 @@ class SecurityScanner
         $this->resolvedIpv6 = array_values(array_unique($target['ipv6'] ?? []));
         $this->pinnedIps = null;
         $this->dnsCache = [];
-        $this->baselineProbe = ['done' => false, 'catchall' => false, 'samples' => []];
+        $this->baselineProbe = ['done' => false, 'catchall' => false, 'samples' => [], 'fingerprints' => [], 'cache' => []];
     }
 
     /**
@@ -592,6 +595,15 @@ class SecurityScanner
                     "Check could not complete: " . $e->getMessage(),
                     'See server error_log for details.');
             }
+        }
+
+        if ($this->activeProbeSkipped > 0) {
+            // A "pass" from a check whose probes were dropped is only partial
+            // coverage; say so instead of implying the target was fully tested.
+            $this->addFinding('Active Probes', 'Probe Budget', 'info',
+                "The active-probe request budget was reached; {$this->activeProbeSkipped} probe request(s) were not sent, so some active checks ran with reduced coverage.",
+                'Raise SECSCAN_ACTIVE_PROBE_MAX_REQUESTS (max 240) if full active coverage is needed for this target.',
+                [], false);
         }
 
         return $this->buildResult();
@@ -1413,16 +1425,17 @@ class SecurityScanner
     {
         $this->lastSockErrno = 0;
         $this->lastSockError = '';
+        $this->lastSslError = '';
         $timeout = max(1.0, $timeout);
 
         $ctx  = stream_context_create(['ssl' => $sslOpts]);
         $prev = ini_get('default_socket_timeout');
         ini_set('default_socket_timeout', (string)(int)ceil($timeout));
         $errno = 0; $errstr = '';
-        $client = @stream_socket_client(
+        $client = $this->captureTlsWarnings(fn() => stream_socket_client(
             "ssl://{$this->connectHost()}:{$this->port}",
             $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT, $ctx
-        );
+        ), $this->lastSslError);
         if ($prev !== false) ini_set('default_socket_timeout', (string)$prev);
 
         $this->lastSockErrno = $errno;
@@ -1441,17 +1454,59 @@ class SecurityScanner
         $this->tlsDeadline    = microtime(true) + $this->tlsPhaseBudget;
         $this->tlsUnreachable = false;
 
-        $client = $this->sslConnect([
+        $primaryOpts = [
             'capture_peer_cert'       => true,
             'capture_peer_cert_chain' => true,
             'verify_peer'             => true,
             'verify_peer_name'        => true,
             'SNI_enabled'             => true,
             'peer_name'               => $this->hostname,
-        ], $this->tlsPrimaryTimeout);
+        ];
+        $client = $this->sslConnect($primaryOpts, $this->tlsPrimaryTimeout);
+        $certFailed = static fn(string $e): bool => stripos($e, 'certificate verify failed') !== false;
+
+        if (!$client && $this->lastSslError !== '' && !$certFailed($this->lastSslError)
+            && stripos($this->lastSslError, 'timed out') === false) {
+            // A server that only speaks TLS 1.0/1.1 (or only legacy suites) is
+            // refused by the scanner's own OpenSSL 3 defaults. Retry once with the
+            // legacy client profile so the host is graded on what it actually
+            // negotiates instead of being reported as unreachable.
+            $firstError = $this->lastSslError;
+            $firstErrno = $this->lastSockErrno;
+            $firstErrstr = $this->lastSockError;
+            $client = $this->sslConnect($primaryOpts + ['ciphers' => $this->legacyCipherList('DEFAULT')], $this->probeTimeout());
+            if (!$client && !$certFailed($this->lastSslError)) {
+                $this->lastSslError = $firstError;
+                $this->lastSockErrno = $firstErrno;
+                $this->lastSockError = $firstErrstr;
+            }
+        }
+
+        if (!$client && $certFailed($this->lastSslError)) {
+            // The server completed a TLS handshake but its certificate did not
+            // validate against the scanner's CA store. That is a certificate
+            // finding, not a timeout: report it, then reconnect without
+            // verification so protocol/cipher/certificate details are still
+            // analysed instead of skipping every TLS check.
+            $this->addFinding('TLS/SSL', 'Certificate Validation', 'critical',
+                'The TLS certificate could not be verified against trusted CAs (self-signed, expired, wrong hostname, or incomplete chain).',
+                'Install a certificate from a public CA that covers this hostname and serve the full intermediate chain.');
+            $client = $this->sslConnect([
+                'verify_peer'      => false,
+                'verify_peer_name' => false,
+                'ciphers'          => $this->legacyCipherList('DEFAULT'),
+            ] + $primaryOpts, $this->probeTimeout());
+        }
         if (!$client) {
             $errno  = $this->lastSockErrno;
             $errstr = $this->lastSockError;
+            if ($errstr === '' && $this->tlsFailureIsServerSide($this->lastSslError)) {
+                // OpenSSL put the real reason in a warning, not in $errstr.
+                $errstr = 'TLS handshake rejected';
+                if (preg_match('/SSL routines::([^\n]+)/i', $this->lastSslError, $em)) {
+                    $errstr = trim($em[1]);
+                }
+            }
             // A timeout means the port didn't finish a TLS handshake in time —
             // usually a slow, rate-limiting, or packet-filtering host, not proof
             // of a broken certificate. Report it as a warning and skip the
@@ -1646,7 +1701,7 @@ class SecurityScanner
             } elseif ($r === false) {
                 $this->addFinding('TLS/SSL', "Deprecated: {$name}", 'pass', "{$name} is disabled.");
             } else {
-                $this->addFinding('TLS/SSL', "Deprecated: {$name}", 'info', "Could not determine {$name} support.");
+                $this->addFinding('TLS/SSL', "Deprecated: {$name}", 'info', "Could not determine {$name} support.", '', [], false);
             }
         }
 
@@ -1664,28 +1719,120 @@ class SecurityScanner
                 } else {
                     $this->addFinding('TLS/SSL', 'Deprecated: SSLv3', 'critical', 'Server accepts SSLv3 (POODLE).', 'Disable SSLv3 immediately.');
                 }
-            } else {
+            } elseif ($r === false) {
                 $this->addFinding('TLS/SSL', 'Deprecated: SSLv3', 'pass', 'SSLv3 is disabled.');
+            } else {
+                $this->addFinding('TLS/SSL', 'Deprecated: SSLv3', 'info',
+                    "Could not determine SSLv3 support (this scanner's TLS library may not be able to offer SSLv3).",
+                    'Verify externally with a tool built with SSLv3 support if this host serves legacy clients.', [], false);
             }
         } else {
             $this->addFinding('TLS/SSL', 'Deprecated: SSLv3', 'info', 'SSLv3 probe not available in this PHP/OpenSSL build.');
         }
     }
 
+    /**
+     * Run a socket/TLS call while collecting every PHP warning it raises.
+     * error_get_last() keeps only the final "Unable to connect" wrapper, which
+     * hides the OpenSSL reason (certificate verify failed, alert, …).
+     */
+    private function captureTlsWarnings(callable $fn, ?string &$messages)
+    {
+        $collected = [];
+        set_error_handler(static function (int $no, string $msg) use (&$collected): bool {
+            $collected[] = $msg;
+            return true;
+        });
+        try {
+            return $fn();
+        } finally {
+            restore_error_handler();
+            $messages = implode("\n", $collected);
+        }
+    }
+
+    /**
+     * Cipher list for legacy-capability probes. OpenSSL 3 (Ubuntu 22.04+/24.04,
+     * Debian 12) defaults to SECLEVEL=2, which makes the *scanner* refuse to
+     * offer TLS 1.0/1.1, NULL and anonymous suites. Without lowering the client
+     * level every such probe "fails" locally and the target is wrongly reported
+     * as having the protocol/cipher disabled.
+     */
+    private function legacyCipherList(string $ciphers = 'ALL:COMPLEMENTOFALL'): string
+    {
+        return $ciphers . ':@SECLEVEL=0';
+    }
+
+    /**
+     * True when a failed handshake was decided by the server (it sent an alert,
+     * answered with another protocol version, or dropped the connection) rather
+     * than by this client being unable to offer the requested protocol/cipher.
+     */
+    public function tlsFailureIsServerSide(string $opensslError): bool
+    {
+        $e = strtolower($opensslError);
+        if ($e === '') return false;
+        if (str_contains($e, 'no ciphers available') || str_contains($e, 'no protocols available')
+            || str_contains($e, 'no cipher match') || str_contains($e, 'failed setting cipher list')) {
+            return false;
+        }
+        return str_contains($e, 'alert')
+            || str_contains($e, 'unsupported protocol')
+            || str_contains($e, 'wrong version number')
+            || str_contains($e, 'unexpected eof')
+            || str_contains($e, 'connection reset')
+            || str_contains($e, 'handshake failure')
+            || str_contains($e, 'no shared cipher')
+            || str_contains($e, 'version too low');
+    }
+
+    /** Protocol name PHP reports in crypto metadata for a client crypto method. */
+    private function protocolNameForMethod(int $method): string
+    {
+        if (defined('STREAM_CRYPTO_METHOD_SSLv3_CLIENT') && $method === STREAM_CRYPTO_METHOD_SSLv3_CLIENT) return 'SSLv3';
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT') && $method === STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT) return 'TLSv1';
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT') && $method === STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT) return 'TLSv1.1';
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT') && $method === STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT) return 'TLSv1.2';
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT') && $method === STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT) return 'TLSv1.3';
+        return '';
+    }
+
+    /**
+     * @return bool|null true = server accepted, false = server rejected,
+     *                   null = could not be determined (network failure, budget
+     *                   spent, or this scanner's TLS library cannot offer it)
+     */
     private function testProtocol(int $method): ?bool
     {
         if ($this->tlsProbesDisabled()) return null;
         $timeout = $this->probeTimeout();
-        $ctx = stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'crypto_method' => $method, 'SNI_enabled' => true, 'peer_name' => $this->hostname]]);
+        $ctx = stream_context_create(['ssl' => [
+            'verify_peer' => false, 'verify_peer_name' => false, 'crypto_method' => $method,
+            'SNI_enabled' => true, 'peer_name' => $this->hostname,
+            'ciphers' => $this->legacyCipherList('DEFAULT'),
+        ]]);
         $errno = 0; $errstr = '';
         $client = @stream_socket_client("tcp://{$this->connectHost()}:{$this->port}", $errno, $errstr, $timeout, STREAM_CLIENT_CONNECT, $ctx);
         if (!$client) return null;
         // Bound the handshake read too: enable_crypto() otherwise blocks up to
         // default_socket_timeout on a host that accepts TCP but stalls the TLS.
         stream_set_timeout($client, (int)ceil($timeout));
-        $success = @stream_socket_enable_crypto($client, true, $method);
+        $error = '';
+        $success = $this->captureTlsWarnings(fn() => stream_socket_enable_crypto($client, true, $method), $error);
+        $meta = stream_get_meta_data($client);
+        $timedOut = (bool)($meta['timed_out'] ?? false);
+        $negotiated = (string)($meta['crypto']['protocol'] ?? '');
         fclose($client);
-        return $success === true;
+        if ($success === true) {
+            // OpenSSL 3 builds without SSLv3 (and some PHP builds) silently fall
+            // back to a version-flexible method, so a "successful" SSLv3 probe can
+            // actually negotiate TLS 1.3. Only the negotiated version is proof.
+            $expected = $this->protocolNameForMethod($method);
+            if ($expected === '' || $negotiated === '') return null;
+            return strcasecmp($negotiated, $expected) === 0 ? true : null;
+        }
+        if ($timedOut) return null;
+        return $this->tlsFailureIsServerSide($error) ? false : null;
     }
 
     private function checkCipherStrength(): void
@@ -1706,11 +1853,14 @@ class SecurityScanner
         ];
 
         $weak = [];
+        $untested = [];
         foreach ($tests as $cs => $desc) {
             // Force TLS 1.2 when enumerating legacy OpenSSL cipher strings.
             // Otherwise TLS 1.3 can connect successfully while ignoring the ciphers option,
             // producing false positives for NULL/aNULL/EXPORT/RC4.
-            if ($this->testCipherGroup($cs, true)) $weak[$cs] = $desc;
+            $r = $this->testCipherGroup($this->legacyCipherList($cs), true);
+            if ($r === true) $weak[$cs] = $desc;
+            elseif ($r === null) $untested[$cs] = $desc;
         }
 
         if (!empty($weak)) {
@@ -1722,8 +1872,17 @@ class SecurityScanner
             $this->addFinding('TLS/SSL', 'Weak Cipher Support', $severity,
                 $message,
                 'Disable all weak ciphers. Use: ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!MD5:!3DES:!RC4');
+        } elseif (count($untested) === count($tests)) {
+            $this->addFinding('TLS/SSL', 'Weak Cipher Support', 'info',
+                "Weak cipher support could not be tested: this scanner's TLS library cannot offer the legacy suites, or the probes did not complete.",
+                'Verify externally (e.g. testssl.sh or SSL Labs) if legacy clients must be excluded.', [], false);
         } else {
-            $this->addFinding('TLS/SSL', 'Weak Cipher Support', 'pass', 'No weak TLS<=1.2 cipher suites accepted.');
+            $tested = array_values(array_diff_key($tests, $untested));
+            $msg = 'No weak TLS<=1.2 cipher suites accepted (tested: ' . implode(', ', $tested) . ').';
+            if ($untested !== []) {
+                $msg .= ' Not testable from this scanner: ' . implode(', ', array_values($untested)) . '.';
+            }
+            $this->addFinding('TLS/SSL', 'Weak Cipher Support', 'pass', $msg);
         }
     }
 
@@ -1751,7 +1910,7 @@ class SecurityScanner
             'ECDHE-ECDSA-CHACHA20-POLY1305' => 'ECDHE-ECDSA+CHACHA20',
         ];
         $supported = [];
-        foreach ($ecdheTests as $c => $d) { if ($this->testCipherGroup($c, true)) $supported[] = $d; }
+        foreach ($ecdheTests as $c => $d) { if ($this->testCipherGroup($c, true) === true) $supported[] = $d; }
         if (!empty($supported)) {
             $this->addFinding('TLS/SSL', 'ECDHE Support', 'pass',
                 'ECDHE supported: ' . implode(', ', array_slice($supported, 0, 3)) . (count($supported) > 3 ? '...' : '') . '.');
@@ -1815,9 +1974,10 @@ class SecurityScanner
         }
     }
 
-    private function testCipherGroup(string $cs, bool $forceTls12 = false): bool
+    /** @return bool|null true = accepted, false = rejected by server, null = undetermined */
+    private function testCipherGroup(string $cs, bool $forceTls12 = false): ?bool
     {
-        if ($this->tlsProbesDisabled()) return false;
+        if ($this->tlsProbesDisabled()) return null;
 
         $ssl = [
             'verify_peer'      => false,
@@ -1832,7 +1992,9 @@ class SecurityScanner
         }
 
         $client = $this->sslConnect($ssl, $this->probeTimeout());
-        if (!$client) return false;
+        if (!$client) {
+            return $this->tlsFailureIsServerSide($this->lastSslError) ? false : null;
+        }
 
         $meta   = stream_get_meta_data($client);
         $crypto = $meta['crypto'] ?? [];
@@ -2924,50 +3086,25 @@ class SecurityScanner
     {
         $paths = array_keys(JoomlaFingerprint::activeProbePaths());
         $base  = $this->originBase();
-        $mh      = curl_multi_init();
-        $handles = [];
-        $buffers = [];
-        $truncated = [];
-
-        foreach ($paths as $path) {
-            $buffers[$path] = '';
-            $truncated[$path] = false;
-            $ch = curl_init();
-            curl_setopt_array($ch, $this->withAuth([
-                CURLOPT_URL            => $base . $path,
-                CURLOPT_RESOLVE        => $this->pinResolve(),
-                CURLOPT_RETURNTRANSFER => false,
-                CURLOPT_TIMEOUT        => 6,
-                CURLOPT_CONNECTTIMEOUT => 4,
-                CURLOPT_FOLLOWLOCATION => false,
-                CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-                CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($buffers[$path], $truncated[$path], $this->probeResponseLimit()),
-            ]));
-            $handles[$path] = $ch;
-            curl_multi_add_handle($mh, $ch);
-        }
-
-        $running = null;
-        do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.5); } while ($running > 0);
+        $urls  = [];
+        foreach ($paths as $path) $urls[$path] = $base . $path;
+        $responses = $this->fetchTargetPaths($urls);
 
         $found   = [];   // human-readable labels
         $score   = 0;
         $version = '';
         $note    = '';
 
-        foreach ($handles as $path => $ch) {
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $body = $buffers[$path];
-            curl_multi_remove_handle($mh, $ch);
-            $this->closeCurl($ch);
+        foreach ($responses as $path => $resp) {
+            $code = $resp['code'];
+            $body = $resp['body'];
 
-            // Ignore soft-404 / catch-all bodies to avoid false positives.
-            if ($body !== '' && $this->matchesBaseline($body)) {
-                continue;
-            }
             $res = JoomlaFingerprint::validateProbe($path, $code, $body);
             if (!$res['matched']) {
+                continue;
+            }
+            // Ignore soft-404 / catch-all bodies to avoid false positives.
+            if ($body !== '' && $this->matchesBaseline($body, $path)) {
                 continue;
             }
             $found[] = $res['label'] . ($res['note'] !== '' ? " ({$res['note']})" : '');
@@ -2979,7 +3116,6 @@ class SecurityScanner
                 $note = $res['note'];
             }
         }
-        curl_multi_close($mh);
 
         if ($score < JoomlaFingerprint::THRESHOLD_DETECTED && $version === '') {
             return; // Not enough active evidence — leave detection unchanged.
@@ -3507,29 +3643,32 @@ class SecurityScanner
     /** @return array{code:int,body:string}|null */
     private function cmsHardeningProbe(string $path): ?array
     {
-        $ch = curl_init();
-        $body = '';
-        $truncated = false;
-        curl_setopt_array($ch, $this->withAuth([
-            CURLOPT_URL => $this->originBase() . $path,
-            CURLOPT_RESOLVE => $this->pinResolve(), CURLOPT_RETURNTRANSFER => false,
-            CURLOPT_TIMEOUT => 8, CURLOPT_CONNECTTIMEOUT => 5,
-            CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($body, $truncated, $this->probeResponseLimit()),
-        ]));
-        $ok = curl_exec($ch);
-        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $hitPrivate = $this->curlHitPrivateIp($ch);
-        $this->closeCurl($ch);
-        if ($hitPrivate || $ok !== true) return null;
-        return ['code' => $code, 'body' => $body];
+        return $this->cmsHardeningProbes(['p' => $path])['p'] ?? null;
+    }
+
+    /**
+     * @param array<string,string> $paths key => origin-relative path
+     * @return array<string,array{code:int,body:string}|null>
+     */
+    private function cmsHardeningProbes(array $paths): array
+    {
+        $urls = [];
+        foreach ($paths as $k => $path) $urls[$k] = $this->originBase() . $path;
+        $out = [];
+        foreach ($this->fetchTargetPaths($urls, 8, 5) as $k => $res) {
+            $out[$k] = $res['failed'] ? null : ['code' => $res['code'], 'body' => $res['body']];
+        }
+        return $out;
     }
 
     private function checkCmsHardening(): void
     {
         if ($this->detectedCms === 'WordPress') {
-            $users = $this->cmsHardeningProbe('/wp-json/wp/v2/users?per_page=1&_fields=id,slug');
+            $wp = $this->cmsHardeningProbes([
+                'users'        => '/wp-json/wp/v2/users?per_page=1&_fields=id,slug',
+                'registration' => '/wp-login.php?action=register',
+            ]);
+            $users = $wp['users'];
             $data = $users !== null ? json_decode($users['body'], true) : null;
             $first = is_array($data) && array_is_list($data) ? ($data[0] ?? null) : null;
             if (($users['code'] ?? 0) === 200 && is_array($first) && isset($first['id'], $first['slug'])) {
@@ -3541,8 +3680,10 @@ class SecurityScanner
                     'The WordPress REST users endpoint did not expose a public user record.');
             }
 
-            $registration = $this->cmsHardeningProbe('/wp-login.php?action=register');
-            if (($registration['code'] ?? 0) === 200 && preg_match('/\bid=["\']registerform["\']|\bname=["\']user_login["\']/i', (string)($registration['body'] ?? ''))) {
+            // user_login also appears on the ordinary login form, so require a
+            // registration-only marker (the form id or the e-mail field).
+            $registration = $wp['registration'];
+            if (($registration['code'] ?? 0) === 200 && preg_match('/\bid=["\']registerform["\']|\bname=["\']user_email["\']/i', (string)($registration['body'] ?? ''))) {
                 $this->addFinding('Technology', 'WordPress Public Registration', 'info',
                     'WordPress registration form is publicly reachable.',
                     'Disable public registration unless it is required, and add anti-spam, email verification, and role controls.');
@@ -3605,45 +3746,24 @@ class SecurityScanner
         // 2. Active: confirm via readme.txt (cap requests to stay polite).
         $slugs = array_slice(array_keys($found), 0, 15);
         $base  = $this->originBase();
-        $mh    = curl_multi_init();
-        $handles = [];
-        $buffers = [];
-        $truncated = [];
-        foreach ($slugs as $slug) {
-            $buffers[$slug] = '';
-            $truncated[$slug] = false;
-            $ch = curl_init();
-            curl_setopt_array($ch, [
-                CURLOPT_URL => "{$base}/wp-content/plugins/{$slug}/readme.txt",
-                CURLOPT_RESOLVE => $this->pinResolve(), CURLOPT_RETURNTRANSFER => false,
-                CURLOPT_TIMEOUT => 6, CURLOPT_CONNECTTIMEOUT => 4,
-                CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-                CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($buffers[$slug], $truncated[$slug], $this->probeResponseLimit()),
-            ]);
-            $handles[$slug] = $ch;
-            curl_multi_add_handle($mh, $ch);
-        }
-        $running = null;
-        do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.5); } while ($running > 0);
+        $urls  = [];
+        foreach ($slugs as $slug) $urls[$slug] = "{$base}/wp-content/plugins/{$slug}/readme.txt";
 
-        foreach ($handles as $slug => $ch) {
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $rb   = $buffers[$slug];
+        foreach ($this->fetchTargetPaths($urls, 6, 4, false) as $slug => $resp) {
+            $code = $resp['code'];
+            $rb   = $resp['body'];
             $confirmed = false;
             $version   = $found[$slug] !== '' ? $found[$slug] : null;
-            if ($code === 200 && $rb !== '' && !$this->matchesBaseline($rb)
-                && stripos($rb, '=== ') !== false) {
+            $readme = "/wp-content/plugins/{$slug}/readme.txt";
+            if ($code === 200 && $rb !== '' && stripos($rb, '=== ') !== false
+                && !$this->matchesBaseline($rb, $readme)) {
                 $confirmed = true;
                 if (preg_match('/Stable tag:\s*([0-9][0-9A-Za-z.\-]*)/i', $rb, $vm)) {
                     $version = $vm[1];
                 }
             }
             $this->installedPlugins[$slug] = ['version' => $version, 'confirmed' => $confirmed];
-            curl_multi_remove_handle($mh, $ch);
-            $this->closeCurl($ch);
         }
-        curl_multi_close($mh);
 
         // Report what was found.
         $lines = [];
@@ -3962,6 +4082,104 @@ class SecurityScanner
      * a "soft 404". Without this baseline, every file/endpoint probe looks
      * "accessible" and produces false-positive criticals.
      */
+    /**
+     * Drive a curl_multi handle until every transfer finishes or the wall-clock
+     * deadline passes. curl_multi_select() returns -1 on some platforms when no
+     * descriptor is ready yet; back off briefly instead of spinning a CPU core.
+     */
+    private function runCurlMulti($mh, float $maxSeconds): void
+    {
+        $deadline = microtime(true) + max(1.0, $maxSeconds);
+        $running = null;
+        do {
+            $status = curl_multi_exec($mh, $running);
+            if ($status !== CURLM_OK || $running < 1) break;
+            if (curl_multi_select($mh, 0.5) === -1) usleep(10000);
+        } while (microtime(true) < $deadline);
+    }
+
+    /**
+     * Fetch several same-origin target paths in parallel (passive discovery —
+     * not counted against the active-probe budget). Every request is pinned to
+     * the validated IPs, carries same-origin auth when $withAuth, keeps only a
+     * bounded body sample, and is discarded if cURL connected to a non-public IP.
+     *
+     * Each $urls value is either an absolute URL string or
+     * ['url' => string, 'opts' => array<int,mixed>] for per-request cURL options
+     * (custom method, extra headers). $extraOpts applies to every request.
+     *
+     * @param array<string|int,string|array{url:string,opts?:array<int,mixed>}> $urls
+     * @param array<int,mixed> $extraOpts
+     * @return array<string|int,array{code:int,body:string,headers:array<string,array<int,string>>,failed:bool}>
+     */
+    private function fetchTargetPaths(array $urls, int $timeout = 6, int $connectTimeout = 4, bool $withAuth = true, array $extraOpts = [], ?int $bodyLimit = null): array
+    {
+        $results = [];
+        $handles = [];
+        $buffers = [];
+        $headers = [];
+        $truncated = [];
+        $resolve = $this->pinResolve();
+        $limit = $bodyLimit ?? $this->probeResponseLimit();
+        $mh = curl_multi_init();
+
+        foreach ($urls as $key => $spec) {
+            $url = is_array($spec) ? (string)($spec['url'] ?? '') : (string)$spec;
+            $perRequest = is_array($spec) ? (array)($spec['opts'] ?? []) : [];
+            $results[$key] = ['code' => 0, 'body' => '', 'headers' => [], 'failed' => true];
+            if ($url === '') continue;
+            $buffers[$key] = '';
+            $headers[$key] = [];
+            $truncated[$key] = false;
+            $opts = $perRequest + $extraOpts + [
+                CURLOPT_URL            => $url,
+                CURLOPT_RESOLVE        => $resolve,
+                CURLOPT_RETURNTRANSFER => false,
+                CURLOPT_TIMEOUT        => $timeout,
+                CURLOPT_CONNECTTIMEOUT => $connectTimeout,
+                CURLOPT_FOLLOWLOCATION => false,
+                CURLOPT_USERAGENT      => self::TARGET_USER_AGENT,
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$headers, $key): int {
+                    $p = explode(':', $line, 2);
+                    if (count($p) === 2) {
+                        $headers[$key][strtolower(trim($p[0]))][] = trim($p[1]);
+                    }
+                    return strlen($line);
+                },
+                CURLOPT_WRITEFUNCTION  => $this->boundedBodyCallback($buffers[$key], $truncated[$key], $limit),
+            ];
+            // Target URL and IP pinning are never overridable by callers.
+            $opts[CURLOPT_URL] = $url;
+            $opts[CURLOPT_RESOLVE] = $resolve;
+            $opts[CURLOPT_FOLLOWLOCATION] = false;
+            $ch = curl_init();
+            curl_setopt_array($ch, $withAuth ? $this->withAuth($opts) : $opts);
+            $handles[$key] = $ch;
+            curl_multi_add_handle($mh, $ch);
+        }
+
+        if ($handles !== []) {
+            $this->runCurlMulti($mh, $timeout + 2);
+            foreach ($handles as $key => $ch) {
+                $errno = curl_errno($ch);
+                $private = $this->curlHitPrivateIp($ch);
+                $code = $private ? 0 : (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                curl_multi_remove_handle($mh, $ch);
+                $this->closeCurl($ch);
+                $results[$key] = [
+                    'code'    => $code,
+                    'body'    => $private ? '' : $buffers[$key],
+                    'headers' => $private ? [] : $headers[$key],
+                    'failed'  => $private || ($errno !== 0 && $code === 0),
+                ];
+            }
+        }
+        curl_multi_close($mh);
+
+        return $results;
+    }
+
     private function getBaseline(): array
     {
         if ($this->baselineProbe['done']) return $this->baselineProbe;
@@ -3970,64 +4188,136 @@ class SecurityScanner
         $rand  = bin2hex(random_bytes(8));
         $paths = ["/{$rand}", "/{$rand}.php", "/{$rand}-not-here/"];
 
-        $mh = curl_multi_init();
-        $handles = [];
-        $buffers = [];
-        $truncated = [];
-        foreach ($paths as $p) {
-            $ch = curl_init();
-            $buffers[$p] = '';
-            $truncated[$p] = false;
-            curl_setopt_array($ch, $this->withAuth([
-                CURLOPT_URL => $base . $p, CURLOPT_RESOLVE => $this->pinResolve(), CURLOPT_RETURNTRANSFER => false,
-                CURLOPT_TIMEOUT => 6, CURLOPT_CONNECTTIMEOUT => 4,
-                CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-                CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($buffers[$p], $truncated[$p], $this->probeResponseLimit()),
-            ]));
-            $handles[$p] = $ch;
-            curl_multi_add_handle($mh, $ch);
-        }
-        $running = null;
-        do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.5); } while ($running > 0);
+        $urls = [];
+        foreach ($paths as $p) $urls[$p] = $base . $p;
 
         $catchall = false;
         $samples  = [];
-        foreach ($handles as $p => $ch) {
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $body = $buffers[$p];
-            if ($code === 200) { $catchall = true; $samples[] = substr($body, 0, 8000); }
-            curl_multi_remove_handle($mh, $ch);
-            $this->closeCurl($ch);
+        $fingerprints = [];
+        foreach ($this->fetchTargetPaths($urls, 6, 4) as $p => $res) {
+            if ($res['code'] !== 200) continue;
+            $catchall = true;
+            $samples[] = substr($res['body'], 0, 8000);
+            // Catch-all pages often echo the requested path (title, breadcrumb,
+            // canonical link). Strip both the path and the random token so the
+            // fingerprint describes the shell, not the request.
+            $fingerprints[] = $this->baselineFingerprint($res['body'], [$p, $rand]);
         }
-        curl_multi_close($mh);
 
-        return $this->baselineProbe = ['done' => true, 'catchall' => $catchall, 'samples' => $samples];
+        return $this->baselineProbe = [
+            'done'         => true,
+            'catchall'     => $catchall,
+            'samples'      => $samples,
+            'fingerprints' => $fingerprints,
+            'cache'        => [],
+        ];
+    }
+
+    /**
+     * Cheap, request-independent fingerprint of a response body used for
+     * soft-404 comparison. Volatile tokens (the requested path, numbers, long
+     * hex/base64 nonces and CSRF tokens) are normalised away first so two
+     * renders of the same catch-all shell compare as equal.
+     *
+     * @param array<int,string> $strip literal fragments to remove (request path, tokens)
+     * @return array{len:int,hash:string,norm:string,set:array<int,true>}
+     */
+    private function baselineFingerprint(string $body, array $strip = []): array
+    {
+        $b = substr($body, 0, 8000);
+        foreach ($strip as $frag) {
+            $frag = (string)$frag;
+            if ($frag === '' || $frag === '/') continue;
+            $variants = array_unique([
+                $frag,
+                rawurlencode($frag),
+                str_replace('%2F', '/', rawurlencode($frag)),
+                htmlspecialchars($frag, ENT_QUOTES | ENT_HTML5),
+                ltrim($frag, '/'),
+            ]);
+            $variants = array_filter($variants, static fn(string $v): bool => strlen($v) >= 2);
+            usort($variants, static fn(string $a, string $c): int => strlen($c) <=> strlen($a));
+            $b = str_ireplace($variants, ' ', $b);
+        }
+
+        $norm = preg_replace(
+            [
+                '/[A-Za-z0-9+\/_-]{32,}={0,2}/',  // long base64/url-safe tokens
+                '/\b[0-9a-f]{12,}\b/i',          // hex nonces, hashes, request ids
+                '/\d+/',                          // timestamps, counters, cache-busters
+                '/\s+/',
+            ],
+            ['T', 'H', '0', ' '],
+            $b
+        );
+        $norm = strtolower(trim((string)$norm));
+
+        // Word 3-gram shingles hashed into a set — O(n) to build, O(n) to compare,
+        // unlike similar_text() which is roughly quadratic in input length.
+        $set = [];
+        $tokens = preg_split('/[\s<>"\'=\/]+/', $norm, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $n = count($tokens);
+        if ($n < 3) {
+            foreach ($tokens as $t) $set[crc32($t)] = true;
+        } else {
+            for ($i = 0; $i + 2 < $n; $i++) {
+                $set[crc32($tokens[$i] . ' ' . $tokens[$i + 1] . ' ' . $tokens[$i + 2])] = true;
+            }
+        }
+
+        return ['len' => strlen($norm), 'hash' => md5($norm), 'norm' => $norm, 'set' => $set];
     }
 
     /**
      * True when a probe response looks the same as the server's catch-all
      * "not found" page — i.e. the path almost certainly does NOT exist and the
-     * 200 is a soft-404. Uses length proximity + textual similarity.
+     * 200 is a soft-404.
+     *
+     * Decision ladder (cheapest first):
+     *   1. identical after normalisation           → soft-404
+     *   2. normalised size differs by > 10 %        → different page
+     *   3. shingle Jaccard ≥ 0.85                   → soft-404
+     *      shingle Jaccard < 0.55                   → different page
+     *   4. ambiguous band only: similar_text() on 2 KB of normalised text, ≥ 88 %
+     *
+     * Pass the probed $path so a catch-all that echoes it is still recognised.
+     * Results are cached per body for the rest of the scan.
      */
-    private function matchesBaseline(string $body): bool
+    private function matchesBaseline(string $body, string $path = ''): bool
     {
         $bl = $this->getBaseline();
         if (!$bl['catchall']) return false;
 
-        $b  = substr($body, 0, 8000);
-        $lb = strlen($b);
-        foreach ($bl['samples'] as $s) {
-            $ls = strlen($s);
-            if ($ls === 0 && $lb === 0) return true;
-            if ($ls === 0 || $lb === 0) continue;
-            $ratio = min($lb, $ls) / max($lb, $ls);
-            if ($ratio < 0.90) continue;            // very different size → not the catch-all
-            $pct = 0.0;
-            similar_text(substr($b, 0, 4000), substr($s, 0, 4000), $pct);
-            if ($pct >= 88.0) return true;
+        $cacheKey = md5(substr($body, 0, 8000)) . '|' . $path;
+        if (isset($this->baselineProbe['cache'][$cacheKey])) {
+            return $this->baselineProbe['cache'][$cacheKey];
         }
-        return false;
+
+        $fp = $this->baselineFingerprint($body, $path !== '' ? [$path] : []);
+        $result = false;
+        foreach ($bl['fingerprints'] ?? [] as $s) {
+            if ($s['len'] === 0 && $fp['len'] === 0) { $result = true; break; }
+            if ($s['len'] === 0 || $fp['len'] === 0) continue;
+            if ($s['hash'] === $fp['hash']) { $result = true; break; }
+
+            $ratio = min($fp['len'], $s['len']) / max($fp['len'], $s['len']);
+            if ($ratio < 0.90) continue;            // very different size → not the catch-all
+
+            $inter = count(array_intersect_key($fp['set'], $s['set']));
+            $union = count($fp['set']) + count($s['set']) - $inter;
+            $jaccard = $union > 0 ? $inter / $union : 1.0;
+            if ($jaccard >= 0.85) { $result = true; break; }
+            if ($jaccard < 0.55) continue;
+
+            $pct = 0.0;
+            similar_text(substr($fp['norm'], 0, 2000), substr($s['norm'], 0, 2000), $pct);
+            if ($pct >= 88.0) { $result = true; break; }
+        }
+
+        if (count($this->baselineProbe['cache']) < 512) {
+            $this->baselineProbe['cache'][$cacheKey] = $result;
+        }
+        return $result;
     }
 
     private function isJsonBody(string $s): bool
@@ -4081,38 +4371,18 @@ class SecurityScanner
             '/docker-compose.yml' => ['docker-compose.yml — Docker config', false],
         ];
 
-        $base    = $this->originBase();
-        $mh      = curl_multi_init();
-        $handles = [];
-        $buffers = [];
-        $truncated = [];
-
-        foreach ($files as $path => [$desc, $critical]) {
-            $ch = curl_init();
-            $buffers[$path] = '';
-            $truncated[$path] = false;
-            curl_setopt_array($ch, $this->withAuth([
-                CURLOPT_URL => $base . $path, CURLOPT_RESOLVE => $this->pinResolve(),
-                CURLOPT_RETURNTRANSFER => false, CURLOPT_TIMEOUT => 6, CURLOPT_CONNECTTIMEOUT => 4,
-                CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-                CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($buffers[$path], $truncated[$path], $this->probeResponseLimit()),
-            ]));
-            $handles[$path] = ['handle' => $ch, 'desc' => $desc, 'critical' => $critical];
-            curl_multi_add_handle($mh, $ch);
-        }
-
-        $running = null;
-        do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.5); } while ($running > 0);
+        $base = $this->originBase();
+        $urls = [];
+        foreach (array_keys($files) as $path) $urls[$path] = $base . $path;
 
         $exposed = [];
-        foreach ($handles as $path => $info) {
-            $ch   = $info['handle'];
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $body = $buffers[$path];
+        foreach ($this->fetchTargetPaths($urls) as $path => $res) {
+            [$desc, $critical] = $files[$path];
+            $code = $res['code'];
+            $body = $res['body'];
 
             // Only a real 200 with content matters; a soft-404 catch-all is ignored.
-            if ($code === 200 && strlen($body) > 0 && !$this->matchesBaseline($body)) {
+            if ($code === 200 && strlen($body) > 0) {
                 // Every path requires a POSITIVE content signature — never "just not an
                 // error page", which a catch-all homepage would satisfy.
                 $isReal = match(true) {
@@ -4142,12 +4412,14 @@ class SecurityScanner
                     str_contains($path, '.sql') => (bool)preg_match('/(INSERT\s+INTO|CREATE\s+TABLE|DROP\s+TABLE|--\s+MySQL dump|ENGINE=)/i', $body),
                     default                    => false,
                 };
-                if ($isReal) $exposed[] = ['path' => $path, 'desc' => $info['desc'], 'critical' => $info['critical']];
+                // Soft-404 comparison runs only after a positive signature, so the
+                // (comparatively expensive) baseline match is skipped for the
+                // common case of a catch-all page that matches nothing.
+                if ($isReal && !$this->matchesBaseline($body, $path)) {
+                    $exposed[] = ['path' => $path, 'desc' => $desc, 'critical' => $critical];
+                }
             }
-            curl_multi_remove_handle($mh, $ch);
-            $this->closeCurl($ch);
         }
-        curl_multi_close($mh);
 
         if (!empty($exposed)) {
             foreach ($exposed as $f) {
@@ -4190,43 +4462,17 @@ class SecurityScanner
             '/setup.php'                 => ['Setup Script (should be removed)',       true],
         ];
 
-        $base    = $this->originBase();
-        $mh      = curl_multi_init();
-        $handles = [];
-        $buffers = [];
-        $truncated = [];
-
-        foreach ($endpoints as $path => [$desc, $critical]) {
-            $ch = curl_init();
-            $buffers[$path] = '';
-            $truncated[$path] = false;
-            curl_setopt_array($ch, $this->withAuth([
-                CURLOPT_URL            => $base . $path,
-                CURLOPT_RESOLVE        => $this->pinResolve(),
-                CURLOPT_RETURNTRANSFER => false,
-                CURLOPT_TIMEOUT        => 6,
-                CURLOPT_CONNECTTIMEOUT => 4,
-                CURLOPT_FOLLOWLOCATION => false,
-                CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-                CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($buffers[$path], $truncated[$path], $this->probeResponseLimit()),
-            ]));
-            $handles[$path] = ['handle' => $ch, 'desc' => $desc, 'critical' => $critical];
-            curl_multi_add_handle($mh, $ch);
-        }
-
-        $running = null;
-        do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.5); } while ($running > 0);
+        $base = $this->originBase();
+        $urls = [];
+        foreach (array_keys($endpoints) as $path) $urls[$path] = $base . $path;
 
         $exposed = [];
-        foreach ($handles as $path => $info) {
-            $ch   = $info['handle'];
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $body = $buffers[$path];
+        foreach ($this->fetchTargetPaths($urls) as $path => $res) {
+            $desc = $endpoints[$path][0];
+            $code = $res['code'];
+            $body = $res['body'];
 
-            if ($code !== 200 || strlen($body) === 0 || $this->matchesBaseline($body)) {
-                curl_multi_remove_handle($mh, $ch);
-                $this->closeCurl($ch);
+            if ($code !== 200 || $body === '') {
                 continue;
             }
 
@@ -4298,14 +4544,10 @@ class SecurityScanner
                     break;
             }
 
-            if ($hit !== null) {
-                $exposed[] = ['path' => $path, 'desc' => $info['desc'], 'severity' => $hit[0], 'note' => $hit[1]];
+            if ($hit !== null && !$this->matchesBaseline($body, $path)) {
+                $exposed[] = ['path' => $path, 'desc' => $desc, 'severity' => $hit[0], 'note' => $hit[1]];
             }
-
-            curl_multi_remove_handle($mh, $ch);
-            $this->closeCurl($ch);
         }
-        curl_multi_close($mh);
 
         if (!empty($exposed)) {
             foreach ($exposed as $f) {
@@ -4338,18 +4580,16 @@ class SecurityScanner
     private function checkSecurityTxt(): void
     {
         $base  = $this->originBase();
-        foreach (['/.well-known/security.txt', '/security.txt'] as $path) {
-            $body = '';
-            $truncated = false;
-            $ch = curl_init();
-            curl_setopt_array($ch, [CURLOPT_URL => $base . $path, CURLOPT_RESOLVE => $this->pinResolve(), CURLOPT_RETURNTRANSFER => false, CURLOPT_TIMEOUT => 8, CURLOPT_USERAGENT => self::TARGET_USER_AGENT, CURLOPT_SSL_VERIFYPEER => false, CURLOPT_FOLLOWLOCATION => false, CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($body, $truncated, $this->probeResponseLimit())]);
-            $ok = curl_exec($ch);
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $this->closeCurl($ch);
+        $urls  = [];
+        foreach (['/.well-known/security.txt', '/security.txt'] as $path) $urls[$path] = $base . $path;
+        foreach ($this->fetchTargetPaths($urls, 8, 5, false) as $path => $res) {
+            $code = $res['code'];
+            $body = $res['body'];
+            $ok   = !$res['failed'];
             // A real security.txt is plain text with a Contact: field — not the
             // site's catch-all HTML shell. Guard against soft-404 false positives.
             if ($ok !== false && $code === 200 && $body !== '' && stripos($body, 'Contact:') !== false
-                && !$this->isHtmlBody($body) && !$this->matchesBaseline($body)) {
+                && !$this->isHtmlBody($body) && !$this->matchesBaseline($body, $path)) {
                 $missing = [];
                 if (stripos($body, 'Expires:') === false)    $missing[] = 'Expires';
                 if (stripos($body, 'Encryption:') === false) $missing[] = 'Encryption (recommended)';
@@ -4363,17 +4603,14 @@ class SecurityScanner
 
     private function checkRobotsTxt(): void
     {
-        $body = '';
-        $truncated = false;
-        $ch = curl_init();
-        curl_setopt_array($ch, [CURLOPT_URL => $this->originBase() . '/robots.txt', CURLOPT_RESOLVE => $this->pinResolve(), CURLOPT_RETURNTRANSFER => false, CURLOPT_TIMEOUT => 8, CURLOPT_USERAGENT => self::TARGET_USER_AGENT, CURLOPT_SSL_VERIFYPEER => false, CURLOPT_FOLLOWLOCATION => false, CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($body, $truncated, $this->probeResponseLimit())]);
-        $ok = curl_exec($ch);
-        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $this->closeCurl($ch);
+        $res  = $this->fetchTargetPaths(['/robots.txt' => $this->originBase() . '/robots.txt'], 8, 5, false)['/robots.txt'];
+        $ok   = !$res['failed'];
+        $code = $res['code'];
+        $body = $res['body'];
         // Must look like an actual robots.txt directive file — not the catch-all
         // HTML shell that a soft-404 server returns for every path.
         $looksLikeRobots = (bool)preg_match('/^\s*(User-agent|Disallow|Allow|Sitemap|Crawl-delay)\s*:/im', $body);
-        if ($ok === false || $code !== 200 || $body === '' || $this->isHtmlBody($body) || $this->matchesBaseline($body) || !$looksLikeRobots) {
+        if ($ok === false || $code !== 200 || $body === '' || $this->isHtmlBody($body) || !$looksLikeRobots || $this->matchesBaseline($body, '/robots.txt')) {
             $this->addFinding('Security', 'robots.txt', 'info', 'No robots.txt found.', 'Add a robots.txt to manage crawler access.');
             return;
         }
@@ -4498,8 +4735,11 @@ class SecurityScanner
             'Googlebot' => 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
             'Bingbot' => 'Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)',
         ];
+        $crawlerSpecs = [];
+        foreach ($crawlerUas as $crawlerName => $crawlerUa) $crawlerSpecs[$crawlerName] = [$this->url, $crawlerUa];
+        $crawlerResponses = $this->seoFetchMulti($crawlerSpecs);
         foreach ($crawlerUas as $crawlerName => $crawlerUa) {
-            $crawler = $this->seoFetch($this->url, $crawlerUa);
+            $crawler = $crawlerResponses[$crawlerName];
             if ($crawler['code'] !== 200 || $crawler['body'] === '' || !$this->isHtmlBody($crawler['body'])) continue;
             $crawlerProbeCompleted = true;
             $crawlerTerms = $this->seoSpamTermsIn($this->seoText($crawler['body']));
@@ -4542,27 +4782,26 @@ class SecurityScanner
     /** Fetch a same-target SEO probe without cookies or authenticated headers. */
     private function seoFetch(string $url, string $userAgent): array
     {
-        $body = '';
-        $truncated = false;
-        $ch = curl_init();
-        curl_setopt_array($ch, [
-            CURLOPT_URL            => $url,
-            CURLOPT_RESOLVE        => $this->pinResolve(),
-            CURLOPT_RETURNTRANSFER => false,
-            CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_TIMEOUT        => 8,
-            CURLOPT_CONNECTTIMEOUT => 4,
-            CURLOPT_USERAGENT      => $userAgent,
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_SSL_VERIFYHOST => 0,
-            CURLOPT_ENCODING       => '',
-            CURLOPT_WRITEFUNCTION  => $this->boundedBodyCallback($body, $truncated, $this->targetResponseLimit()),
-        ]);
-        $ok = curl_exec($ch);
-        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $privateIp = $this->curlHitPrivateIp($ch);
-        $this->closeCurl($ch);
-        return ['code' => $privateIp || $ok === false ? 0 : $code, 'body' => $body];
+        return $this->seoFetchMulti(['p' => [$url, $userAgent]])['p'];
+    }
+
+    /**
+     * Parallel variant of seoFetch().
+     *
+     * @param array<string,array{0:string,1:string}> $specs key => [url, user agent]
+     * @return array<string,array{code:int,body:string}>
+     */
+    private function seoFetchMulti(array $specs): array
+    {
+        $requests = [];
+        foreach ($specs as $key => [$url, $ua]) {
+            $requests[$key] = ['url' => $url, 'opts' => [CURLOPT_USERAGENT => $ua, CURLOPT_ENCODING => '', CURLOPT_SSL_VERIFYHOST => 0]];
+        }
+        $out = [];
+        foreach ($this->fetchTargetPaths($requests, 8, 4, false, [], $this->targetResponseLimit()) as $key => $res) {
+            $out[$key] = ['code' => $res['failed'] ? 0 : $res['code'], 'body' => $res['body']];
+        }
+        return $out;
     }
 
     private function seoText(string $html): string
@@ -5027,29 +5266,34 @@ class SecurityScanner
     //  DANGEROUS HTTP METHODS  (TRACE / XST, PUT, DELETE …)
     // ================================================================
 
+    /**
+     * True when a TRACE response body is a genuine echo of our request: it must
+     * start with the TRACE request line and contain the unique marker header.
+     * Pure/offline for unit testing.
+     */
+    public function isTraceEcho(string $body, string $marker): bool
+    {
+        if ($body === '' || $marker === '') return false;
+        return str_contains($body, $marker)
+            && (bool)preg_match('/^\s*TRACE\s+\S+\s+HTTP\/\d/i', $body);
+    }
+
     private function checkHTTPMethods(): void
     {
-        $ch = curl_init();
-        curl_setopt_array($ch, [
-            CURLOPT_URL            => $this->url,
-            CURLOPT_RESOLVE        => $this->pinResolve(),
-            CURLOPT_CUSTOMREQUEST  => 'OPTIONS',
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HEADER         => true,
-            CURLOPT_NOBODY         => true,
-            CURLOPT_TIMEOUT        => 8,
-            CURLOPT_CONNECTTIMEOUT => 5,
-            CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-            CURLOPT_SSL_VERIFYPEER => false,
-        ]);
-        $resp = (string)@curl_exec($ch);
-        $this->closeCurl($ch);
+        // OPTIONS and TRACE are independent, so send them together. TRACE carries
+        // a unique header: a genuine TRACE echo returns the request line and that
+        // header, whereas a server that ignores the method and serves its normal
+        // page merely happens to contain the word "trace" somewhere.
+        $traceMarker = self::PROBE_MARKER . '-' . bin2hex(random_bytes(4));
+        $res = $this->fetchTargetPaths([
+            'options' => ['url' => $this->url, 'opts' => [CURLOPT_CUSTOMREQUEST => 'OPTIONS', CURLOPT_NOBODY => true]],
+            'trace'   => ['url' => $this->url, 'opts' => [
+                CURLOPT_CUSTOMREQUEST => 'TRACE',
+                CURLOPT_HTTPHEADER    => ['X-SecScan-Trace: ' . $traceMarker],
+            ]],
+        ], 8, 5, false);
 
-        $allow = '';
-        if (preg_match('/^Allow:\s*(.+)$/mi', $resp, $m)) {
-            $allow = strtoupper(trim($m[1]));
-        }
+        $allow = strtoupper(trim((string)($res['options']['headers']['allow'][0] ?? '')));
 
         $risky = [];
         foreach (['TRACE', 'TRACK', 'PUT', 'DELETE', 'CONNECT', 'PATCH'] as $method) {
@@ -5059,28 +5303,8 @@ class SecurityScanner
         }
 
         // Actively probe TRACE — XST lets script read otherwise-HttpOnly cookies.
-        $traceEnabled = false;
-        $traceBody = '';
-        $traceTruncated = false;
-        $ch2 = curl_init();
-        curl_setopt_array($ch2, [
-            CURLOPT_URL            => $this->url,
-            CURLOPT_RESOLVE        => $this->pinResolve(),
-            CURLOPT_CUSTOMREQUEST  => 'TRACE',
-            CURLOPT_RETURNTRANSFER => false,
-            CURLOPT_TIMEOUT        => 8,
-            CURLOPT_CONNECTTIMEOUT => 5,
-            CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_WRITEFUNCTION  => $this->boundedBodyCallback($traceBody, $traceTruncated, $this->probeResponseLimit()),
-        ]);
-        $traceOk = @curl_exec($ch2);
-        $traceCode = (int)curl_getinfo($ch2, CURLINFO_HTTP_CODE);
-        $this->closeCurl($ch2);
-        if ($traceOk !== false && $traceCode === 200 && stripos($traceBody, 'TRACE') !== false) {
-            $traceEnabled = true;
-        }
+        $traceEnabled = ($res['trace']['code'] ?? 0) === 200
+            && $this->isTraceEcho((string)($res['trace']['body'] ?? ''), $traceMarker);
 
         if ($traceEnabled || in_array('TRACE', $risky, true) || in_array('TRACK', $risky, true)) {
             $this->addFinding('Headers', 'HTTP TRACE Method', 'warning',
@@ -5755,6 +5979,9 @@ class SecurityScanner
     /** Number of HTTP requests issued by the extended probes this scan. */
     private int $activeProbeRequests = 0;
 
+    /** Probes not sent because the per-scan budget was exhausted. */
+    private int $activeProbeSkipped = 0;
+
     private function activeProbesEnabled(): bool
     {
         return (bool)secscan_config('allow_active_probes');
@@ -5765,7 +5992,10 @@ class SecurityScanner
     {
         $max = (int)secscan_config('active_probe_max_requests');
         if ($max < 1) $max = 32;
-        if ($this->activeProbeRequests >= $max) return false;
+        if ($this->activeProbeRequests >= $max) {
+            $this->activeProbeSkipped++;
+            return false;
+        }
         $this->activeProbeRequests++;
         return true;
     }
@@ -5912,11 +6142,7 @@ class SecurityScanner
         }
 
         if ($handles !== []) {
-            $running = null;
-            do {
-                curl_multi_exec($mh, $running);
-                if ($running > 0) curl_multi_select($mh, 0.5);
-            } while ($running > 0);
+            $this->runCurlMulti($mh, max(3, $timeout) + 2);
 
             foreach ($handles as $i => $ch) {
                 $errno = curl_errno($ch);
@@ -6137,11 +6363,14 @@ class SecurityScanner
                 $paramByIndex[] = $param;
             }
         }
+        // Differential check: a page that already shows a database error (or a
+        // tutorial that quotes one) must not be blamed on the injected quote.
+        $baselineSig = $this->analyzeSqlError($this->responseBody);
         $hit = null;
         foreach ($this->httpProbeMulti($requests, 6) as $i => $res) {
             if ($res['failed']) continue;
             $sig = $this->analyzeSqlError($res['body']);
-            if ($sig !== '') { $hit = ['param' => $paramByIndex[$i] ?? '', 'sig' => $sig]; break; }
+            if ($sig !== '' && $sig !== $baselineSig) { $hit = ['param' => $paramByIndex[$i] ?? '', 'sig' => $sig]; break; }
         }
 
         if ($hit !== null) {
@@ -6172,10 +6401,19 @@ class SecurityScanner
                 $paramByIndex[] = $param;
             }
         }
+        $passwdSignature = static fn(string $b): bool => (bool)preg_match('/^root:.*:0:0:/m', $b) || str_contains($b, 'root:x:0:0');
+        // A Linux tutorial page that already quotes /etc/passwd cannot be tested
+        // by signature without false positives.
+        if ($passwdSignature($this->responseBody)) {
+            $this->addFinding('Active Probes', 'Path Traversal', 'info',
+                'Path traversal probe skipped: the page already contains /etc/passwd-style text, so a file-disclosure signature would be ambiguous.',
+                '', [], false);
+            return;
+        }
         $hit = '';
         foreach ($this->httpProbeMulti($requests, 6) as $i => $res) {
             if ($res['failed']) continue;
-            if (preg_match('/^root:.*:0:0:/m', $res['body']) || str_contains($res['body'], 'root:x:0:0')) { $hit = $paramByIndex[$i] ?? ''; break; }
+            if ($passwdSignature($res['body'])) { $hit = $paramByIndex[$i] ?? ''; break; }
         }
 
         if ($hit !== '') {
@@ -6220,7 +6458,8 @@ class SecurityScanner
 
         $exposed = [];
         foreach ($this->httpProbeMulti($requests, 6) as $i => $res) {
-            if ($res['failed'] || $res['code'] !== 200 || $res['body'] === '' || $this->matchesBaseline($res['body'])) continue;
+            if ($res['failed'] || $res['code'] !== 200 || $res['body'] === '') continue;
+            if ($this->matchesBaseline($res['body'], (string)parse_url($requests[$i]['url'], PHP_URL_PATH))) continue;
             $decoded = json_decode($res['body'], true);
             if (is_array($decoded) && (isset($decoded['mappings']) || isset($decoded['sources']))) {
                 $exposed[] = $names[$i] ?? 'source map';
@@ -6308,7 +6547,7 @@ class SecurityScanner
         $foundJson = null;
         $foundUi = null;
         foreach ($this->httpProbeMulti($requests, 6) as $i => $res) {
-            if ($res['failed'] || $res['code'] !== 200 || $res['body'] === '' || $this->matchesBaseline($res['body'])) continue;
+            if ($res['failed'] || $res['code'] !== 200 || $res['body'] === '' || $this->matchesBaseline($res['body'], $paths[$i] ?? '')) continue;
             if ($this->analyzeOpenApiDocument($res['body']) !== '') { $foundJson = $paths[$i] ?? ''; break; }
             if ($foundUi === null && stripos($res['body'], 'swagger-ui') !== false) $foundUi = $paths[$i] ?? '';
         }
@@ -6638,7 +6877,7 @@ class SecurityScanner
         foreach ($paths as $path) $requests[] = ['url' => $base . $path];
 
         foreach ($this->httpProbeMulti($requests, 6) as $i => $res) {
-            if ($res['failed'] || $res['code'] !== 200 || $res['body'] === '' || $this->matchesBaseline($res['body'])) continue;
+            if ($res['failed'] || $res['code'] !== 200 || $res['body'] === '' || $this->matchesBaseline($res['body'], $paths[$i] ?? '')) continue;
             $kind = $kinds[$i] ?? '';
             $path = $paths[$i] ?? '';
             if ($kind === 'drupal') {
@@ -6667,7 +6906,9 @@ class SecurityScanner
             $themeRequests = [];
             foreach ($slugs as $slug) $themeRequests[] = ['url' => $base . '/wp-content/themes/' . $slug . '/style.css'];
             foreach ($this->httpProbeMulti($themeRequests, 6) as $i => $res) {
-                if ($res['failed'] || $res['code'] !== 200 || $res['body'] === '' || $this->matchesBaseline($res['body'])) continue;
+                if ($res['failed'] || $res['code'] !== 200 || $res['body'] === '') continue;
+                if (!preg_match('/^\s*Version:\s*[0-9]/mi', $res['body'])) continue;
+                if ($this->matchesBaseline($res['body'], '/wp-content/themes/' . ($slugs[$i] ?? '') . '/style.css')) continue;
                 if (preg_match('/^\s*Version:\s*([0-9][0-9A-Za-z.\-]*)/mi', $res['body'], $vm)) {
                     $this->addFinding('Technology', 'WordPress Theme Version', 'info',
                         "WordPress theme '{$slugs[$i]}' version {$vm[1]} is disclosed via style.css.",
@@ -6708,7 +6949,12 @@ class SecurityScanner
     private function checkCORSReflection(): void
     {
         $probeOrigin = 'https://secscan-cors-probe.example'; // reserved TLD (RFC 2606)
-        $headers = $this->corsProbe($probeOrigin);
+        $probes = $this->corsProbes([
+            'origin'    => [$probeOrigin, false],
+            'null'      => ['null', false],
+            'preflight' => [$probeOrigin, true],
+        ]);
+        $headers = $probes['origin'];
         if ($headers === null) return;
         $acao = $headers['acao'];
         $acac = $headers['acac'];
@@ -6734,7 +6980,7 @@ class SecurityScanner
         // `null` is a special opaque origin produced by sandboxed iframes and
         // local files. It must be evaluated separately from a normal attacker
         // URL because some origin allow-lists accidentally include it.
-        $null = $this->corsProbe('null');
+        $null = $probes['null'];
         if ($null !== null && strtolower($null['acao']) === 'null') {
             $severity = $null['acac'] === 'true' ? 'critical' : 'warning';
             $this->addFinding('CORS', 'CORS Null Origin', $severity,
@@ -6744,7 +6990,7 @@ class SecurityScanner
 
         // A non-mutating OPTIONS preflight checks whether an arbitrary origin
         // can request a sensitive method. No application state is changed.
-        $preflight = $this->corsProbe($probeOrigin, true);
+        $preflight = $probes['preflight'];
         if ($preflight !== null && strcasecmp($preflight['acao'], $probeOrigin) === 0
             && $preflight['acac'] === 'true'
             && preg_match('/(?:^|,\s*)(?:DELETE|\*)(?:,|$)/i', $preflight['acam'])) {
@@ -6754,40 +7000,39 @@ class SecurityScanner
         }
     }
 
-    /** @return array{acao:string,acac:string,acam:string}|null */
-    private function corsProbe(string $origin, bool $preflight = false): ?array
+    /**
+     * Send several CORS probes in parallel.
+     *
+     * @param array<string,array{0:string,1:bool}> $specs key => [Origin, isPreflight]
+     * @return array<string,array{acao:string,acac:string,acam:string}|null>
+     */
+    private function corsProbes(array $specs): array
     {
-        $headers = ['Origin: ' . $origin];
-        if ($preflight) {
-            $headers[] = 'Access-Control-Request-Method: DELETE';
-            $headers[] = 'Access-Control-Request-Headers: X-SecScan-Probe';
+        $requests = [];
+        foreach ($specs as $key => [$origin, $preflight]) {
+            $headers = ['Origin: ' . $origin];
+            if ($preflight) {
+                $headers[] = 'Access-Control-Request-Method: DELETE';
+                $headers[] = 'Access-Control-Request-Headers: X-SecScan-Probe';
+            }
+            $requests[$key] = ['url' => $this->url, 'opts' => [
+                CURLOPT_NOBODY        => !$preflight,
+                CURLOPT_CUSTOMREQUEST => $preflight ? 'OPTIONS' : 'HEAD',
+                CURLOPT_HTTPHEADER    => $headers,
+            ]];
         }
-        $responseHeaders = '';
-        $body = '';
-        $truncated = false;
-        $ch = curl_init();
-        curl_setopt_array($ch, [
-            CURLOPT_URL => $this->url, CURLOPT_RESOLVE => $this->pinResolve(),
-            CURLOPT_RETURNTRANSFER => false, CURLOPT_HEADER => false,
-            CURLOPT_NOBODY => !$preflight, CURLOPT_CUSTOMREQUEST => $preflight ? 'OPTIONS' : 'HEAD',
-            CURLOPT_TIMEOUT => 8, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_USERAGENT => self::TARGET_USER_AGENT, CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_HTTPHEADER => $headers,
-            CURLOPT_HEADERFUNCTION => static function ($ch, string $header) use (&$responseHeaders): int {
-                $responseHeaders .= $header;
-                return strlen($header);
-            },
-            CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($body, $truncated, $this->probeResponseLimit()),
-        ]);
-        $ok = @curl_exec($ch);
-        $hitPrivate = $this->curlHitPrivateIp($ch);
-        $this->closeCurl($ch);
-        if ($hitPrivate || $ok === false) return null;
 
-        $read = static function (string $name) use ($responseHeaders): string {
-            return preg_match('/^' . preg_quote($name, '/') . ':\s*(.+)$/mi', $responseHeaders, $m) ? trim($m[1]) : '';
-        };
-        return ['acao' => $read('Access-Control-Allow-Origin'), 'acac' => strtolower($read('Access-Control-Allow-Credentials')), 'acam' => $read('Access-Control-Allow-Methods')];
+        $out = [];
+        foreach ($this->fetchTargetPaths($requests, 8, 5, false) as $key => $res) {
+            if ($res['failed']) { $out[$key] = null; continue; }
+            $h = $res['headers'];
+            $out[$key] = [
+                'acao' => (string)($h['access-control-allow-origin'][0] ?? ''),
+                'acac' => strtolower((string)($h['access-control-allow-credentials'][0] ?? '')),
+                'acam' => (string)($h['access-control-allow-methods'][0] ?? ''),
+            ];
+        }
+        return $out;
     }
 
     // ================================================================
@@ -6802,37 +7047,18 @@ class SecurityScanner
             '/clientaccesspolicy.xml' => 'Silverlight client-access policy',
         ];
 
-        $mh = curl_multi_init();
-        $handles = [];
-        $buffers = [];
-        $truncated = [];
-        foreach ($targets as $path => $desc) {
-            $buffers[$path] = '';
-            $truncated[$path] = false;
-            $ch = curl_init();
-            curl_setopt_array($ch, $this->withAuth([
-                CURLOPT_URL => $base . $path, CURLOPT_RESOLVE => $this->pinResolve(),
-                CURLOPT_RETURNTRANSFER => false, CURLOPT_TIMEOUT => 6, CURLOPT_CONNECTTIMEOUT => 4,
-                CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => self::TARGET_USER_AGENT, CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($buffers[$path], $truncated[$path], $this->probeResponseLimit()),
-            ]));
-            $handles[$path] = ['ch' => $ch, 'desc' => $desc];
-            curl_multi_add_handle($mh, $ch);
-        }
-        $running = null;
-        do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.5); } while ($running > 0);
+        $urls = [];
+        foreach (array_keys($targets) as $path) $urls[$path] = $base . $path;
 
         $found = false;
-        foreach ($handles as $path => $info) {
-            $ch   = $info['ch'];
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $body = $buffers[$path];
-            curl_multi_remove_handle($mh, $ch);
-            $this->closeCurl($ch);
+        foreach ($this->fetchTargetPaths($urls) as $path => $res) {
+            $info = ['desc' => $targets[$path]];
+            $code = $res['code'];
+            $body = $res['body'];
 
             $isPolicy = stripos($body, '<cross-domain-policy') !== false
                      || stripos($body, '<access-policy') !== false;
-            if ($code !== 200 || $body === '' || !$isPolicy || $this->matchesBaseline($body)) {
+            if ($code !== 200 || $body === '' || !$isPolicy || $this->matchesBaseline($body, $path)) {
                 continue;
             }
 
@@ -6850,7 +7076,6 @@ class SecurityScanner
                     "If Flash/Silverlight is no longer used, delete {$path} to reduce attack surface.");
             }
         }
-        curl_multi_close($mh);
 
         if (!$found) {
             $this->addFinding('CORS', 'Cross-Domain Policy', 'pass',
@@ -6867,37 +7092,15 @@ class SecurityScanner
         $base = $this->originBase();
         $dirs = ['/images/', '/img/', '/assets/', '/uploads/', '/files/', '/css/', '/js/', '/backup/', '/old/', '/tmp/', '/static/', '/media/'];
 
-        $mh = curl_multi_init();
-        $handles = [];
-        $buffers = [];
-        $truncated = [];
-        foreach ($dirs as $d) {
-            $ch = curl_init();
-            $buffers[$d] = '';
-            $truncated[$d] = false;
-            curl_setopt_array($ch, $this->withAuth([
-                CURLOPT_URL => $base . $d, CURLOPT_RESOLVE => $this->pinResolve(),
-                CURLOPT_RETURNTRANSFER => false, CURLOPT_TIMEOUT => 6, CURLOPT_CONNECTTIMEOUT => 4,
-                CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => self::TARGET_USER_AGENT, CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_WRITEFUNCTION => $this->boundedBodyCallback($buffers[$d], $truncated[$d], $this->probeResponseLimit()),
-            ]));
-            $handles[$d] = $ch;
-            curl_multi_add_handle($mh, $ch);
-        }
-        $running = null;
-        do { curl_multi_exec($mh, $running); curl_multi_select($mh, 0.5); } while ($running > 0);
+        $urls = [];
+        foreach ($dirs as $d) $urls[$d] = $base . $d;
 
         $listed = [];
-        foreach ($handles as $d => $ch) {
-            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $body = $buffers[$d];
-            if ($code === 200 && $this->looksLikeDirectoryListing($body)) {
+        foreach ($this->fetchTargetPaths($urls) as $d => $res) {
+            if ($res['code'] === 200 && $this->looksLikeDirectoryListing($res['body'])) {
                 $listed[] = $d;
             }
-            curl_multi_remove_handle($mh, $ch);
-            $this->closeCurl($ch);
         }
-        curl_multi_close($mh);
 
         if (!empty($listed)) {
             $this->addFinding('Exposed Files', 'Directory Listing', 'warning',
@@ -7023,32 +7226,22 @@ class SecurityScanner
         $introspectableAt = null;
         $presentAt        = null;
 
+        $urls = [];
+        foreach ($paths as $path) $urls[$path] = $base . $path;
+        // All candidate endpoints are probed in parallel; results are still
+        // evaluated in $paths order so the reported endpoint is deterministic.
+        $responses = $this->fetchTargetPaths($urls, 8, 5, true, [
+            CURLOPT_POST       => true,
+            CURLOPT_POSTFIELDS => $payload,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'],
+        ]);
+
         foreach ($paths as $path) {
-            $body = '';
-            $truncated = false;
-            $ch = curl_init();
-            curl_setopt_array($ch, $this->withAuth([
-                CURLOPT_URL            => $base . $path,
-                CURLOPT_RESOLVE        => $this->pinResolve(),
-                CURLOPT_RETURNTRANSFER => false,
-                CURLOPT_TIMEOUT        => 8,
-                CURLOPT_CONNECTTIMEOUT => 5,
-                CURLOPT_FOLLOWLOCATION => false,
-                CURLOPT_USERAGENT => self::TARGET_USER_AGENT,
-                CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_POST           => true,
-                CURLOPT_POSTFIELDS     => $payload,
-                CURLOPT_HTTPHEADER     => ['Content-Type: application/json', 'Accept: application/json'],
-                CURLOPT_WRITEFUNCTION  => $this->boundedBodyCallback($body, $truncated, $this->probeResponseLimit()),
-            ]));
-            $ok         = @curl_exec($ch);
-            $hitPrivate = $this->curlHitPrivateIp($ch);
-            $this->closeCurl($ch);
-            if ($hitPrivate) return; // SSRF guard — abort the whole check
-            if ($ok === false) continue;
-            if ($body === '' || $this->matchesBaseline($body)) continue;
+            $body = $responses[$path]['body'] ?? '';
+            if ($body === '') continue;
 
             $class = $this->classifyGraphqlResponse($body);
+            if ($class === 'none' || $this->matchesBaseline($body, $path)) continue;
             if ($class === 'enabled') { $introspectableAt = $path; break; }
             if ($class === 'present' && $presentAt === null) { $presentAt = $path; }
         }
