@@ -41,6 +41,11 @@ if (!in_array($_SERVER['REQUEST_METHOD'], ['GET', 'POST'], true)) {
     $sendJson(['error' => 'Method not allowed.'], 405);
 }
 
+// Block scans that another website triggers through a visitor's browser.
+if (secscan_is_cross_site_browser_request()) {
+    $sendJson(['error' => 'Cross-site scan requests are not allowed.'], 403);
+}
+
 $rawBody = $_SERVER['REQUEST_METHOD'] === 'POST' ? secscan_read_request_body() : '';
 if ($rawBody === null) {
     $sendJson(['error' => 'Request body is too large.'], 413);
@@ -60,31 +65,19 @@ if (!$target['ok']) {
 }
 
 $clientIp = secscan_client_ip();
-if (secscan_is_owner_bypass_ip($clientIp)) {
-    $rate = ['allowed' => true, 'limit' => 'bypass', 'remaining' => 'bypass', 'reset' => time(), 'retry_after' => 0, 'storage_failed' => false];
-    header('X-RateLimit-Bypass: owner-ip');
-} else {
-    $rate = RateLimiter::consume(
-        'scan_v5',
-        $clientIp,
-        (int)secscan_config('scan_rate_limit'),
-        (int)secscan_config('scan_rate_window')
-    );
-}
+$quota = secscan_enforce_scan_quota($clientIp, (string)$target['hostname']);
+secscan_send_quota_headers($quota);
 
-header('X-RateLimit-Limit: ' . $rate['limit']);
-header('X-RateLimit-Remaining: ' . $rate['remaining']);
-header('X-RateLimit-Reset: ' . $rate['reset']);
-
-if (!empty($rate['storage_failed'])) {
-    $sendJson(['error' => 'Rate-limit service is unavailable. Please try again later.'], 503);
-}
-
-if (!$rate['allowed']) {
-    header('Retry-After: ' . $rate['retry_after']);
+if (!$quota['ok']) {
+    if ($quota['status'] === 503) {
+        $sendJson(['error' => 'Rate-limit service is unavailable. Please try again later.'], 503);
+    }
     $sendJson([
-        'error' => 'Rate limit exceeded. Please wait before scanning again.',
-        'retry_after' => $rate['retry_after'],
+        'error' => $quota['scope'] === 'target'
+            ? 'This domain has reached its scan limit. Please try again later.'
+            : 'Rate limit exceeded. Please wait before scanning again.',
+        'scope' => $quota['scope'],
+        'retry_after' => $quota['retry_after'],
     ], 429);
 }
 

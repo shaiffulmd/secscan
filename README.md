@@ -77,6 +77,34 @@ php -r "echo password_hash('YourNewPassword', PASSWORD_BCRYPT), PHP_EOL;"
 ```
 
 Store `SECSCAN_DATA_DIR` outside the public web root when possible. Apache deny rules are included as a fallback, but web-server config is safer than relying only on `.htaccess`.
+`config.php` also reads `../.env` (one level above the web root), so move `.env`
+there. The dashboard and `scripts/preflight.php` warn while `.env`, the data
+directory or the database are still inside the web root.
+
+On Nginx (which ignores `.htaccess`), deny these paths explicitly:
+
+```nginx
+location ~ /\.                      { deny all; }
+location ~ ^/(data|src|scripts|tmp|mockups|_to_delete)/ { deny all; }
+location ~ \.(db|sqlite3?|sql|log|bak|zip|env|ini|lock)$ { deny all; }
+location ~ ^/(config\.php|test\.php|README\.md|AGENTS\.md|VERSION|composer\.(json|lock))$ { deny all; }
+```
+
+### Rate limiting
+
+- Per-client quota (`SECSCAN_SCAN_RATE_LIMIT` / `_WINDOW`) keys IPv4 per address
+  and IPv6 per network prefix (`SECSCAN_RATE_LIMIT_IPV6_PREFIX`, default /64), so
+  rotating addresses inside one IPv6 allocation does not reset the quota.
+- When a bucket reaches `SECSCAN_RATE_LIMIT_MAX_KEYS`, the least-recently-active
+  keys are evicted instead of rejecting every new visitor.
+- Per-target cap (`SECSCAN_TARGET_RATE_LIMIT` / `_WINDOW`, default 20 per hour)
+  limits how often one hostname can be scanned across all users. It is checked
+  before the client quota is spent.
+- Owner bypass: `SECSCAN_OWNER_BYPASS_IPS` networks, or a browser that is logged
+  in to the dashboard. The old IP-based bypass after login was removed because
+  everyone behind the admin's NAT inherited it.
+- `api.php` and the UI reject browser requests initiated by another site
+  (`Sec-Fetch-Site` / `Origin`); non-browser clients such as curl are unaffected.
 
 ### Contact Us
 

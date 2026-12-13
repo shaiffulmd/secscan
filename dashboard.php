@@ -21,8 +21,8 @@ if (!in_array($requestMethod, ['GET', 'HEAD', 'POST'], true)) {
 
 define('DASHBOARD_PASSWORD_HASH', (string)secscan_config('dashboard_password_hash'));
 
-define('SESSION_NAME',    'secscan_dash');
-define('SESSION_TIMEOUT', 3600); // 1 jam
+define('SESSION_NAME',    SECSCAN_DASH_SESSION_NAME);
+define('SESSION_TIMEOUT', SECSCAN_DASH_SESSION_TIMEOUT); // 1 jam
 $appVersion = secscan_app_version();
 
 // ----------------------------------------------------------------
@@ -52,7 +52,6 @@ if (empty($_SESSION['csrf_token'])) {
 
 // Expire session selepas SESSION_TIMEOUT saat
 if (isset($_SESSION['last_active']) && (time() - $_SESSION['last_active']) > SESSION_TIMEOUT) {
-    secscan_forget_owner_bypass_ip((string)($_SESSION['owner_bypass_ip'] ?? secscan_client_ip()));
     session_unset(); session_destroy(); session_start(); session_regenerate_id(true);
 }
 // session_destroy() above clears the token; make sure the fresh session is safe
@@ -60,10 +59,10 @@ if (isset($_SESSION['last_active']) && (time() - $_SESSION['last_active']) > SES
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
+// The scan-quota owner bypass now follows this authenticated session cookie
+// (see secscan_has_owner_session()), not the admin's IP address.
 if (isset($_SESSION['auth'])) {
     $_SESSION['last_active'] = time();
-    $_SESSION['owner_bypass_ip'] = secscan_client_ip();
-    secscan_remember_owner_bypass_ip((string)$_SESSION['owner_bypass_ip'], SESSION_TIMEOUT);
 }
 
 $isLoggedIn = ($_SESSION['auth'] ?? false) === true;
@@ -79,7 +78,6 @@ if (!$isLoggedIn && $setupError !== '') {
 if ($requestMethod === 'POST' && isset($_POST['logout'])
     && is_string($_POST['csrf_token'] ?? null)
     && hash_equals((string)$_SESSION['csrf_token'], $_POST['csrf_token'])) {
-    secscan_forget_owner_bypass_ip((string)($_SESSION['owner_bypass_ip'] ?? secscan_client_ip()));
     session_unset(); session_destroy();
     header('Location: dashboard.php'); exit;
 }
@@ -106,8 +104,6 @@ if ($requestMethod === 'POST' && !$isLoggedIn) {
         session_regenerate_id(true);
         $_SESSION['auth']        = true;
         $_SESSION['last_active'] = time();
-        $_SESSION['owner_bypass_ip'] = secscan_client_ip();
-        secscan_remember_owner_bypass_ip((string)$_SESSION['owner_bypass_ip'], SESSION_TIMEOUT);
         $isLoggedIn = true;
         header('Location: dashboard.php'); exit;
     } elseif ($loginError === '') {
@@ -170,6 +166,8 @@ $contactMessages = [];
 $pageSize    = 50;
 $page        = max(1, (int)($_GET['p'] ?? 1));
 $currentClientIp = secscan_client_ip();
+
+$storageWarnings = $isLoggedIn ? secscan_public_storage_warnings() : [];
 
 if ($isLoggedIn) {
     $loggerPath = __DIR__ . '/logger.php';
@@ -411,7 +409,7 @@ $gradeDonutStyle = $gradeStops === []
 
 $dailyValues = array_values($dailyScans);
 $dailyDays = array_keys($dailyScans);
-$dailyMax = $dailyValues === [] ? 1 : max($dailyValues);
+$dailyMax = $dailyValues === [] ? 1 : max(1, (int)max($dailyValues)); // no scans in range = all zeros
 $dailyPoints = [];
 $dailyPointCount = count($dailyValues);
 foreach ($dailyValues as $index => $count) {
@@ -1038,6 +1036,9 @@ tr:hover td { background: color-mix(in srgb, var(--elevated) 76%, transparent); 
 }
 .pill.good { color: var(--green); background: rgba(21,128,61,.10); border-color: rgba(21,128,61,.26); }
 .pill.warn { color: var(--amber); background: rgba(180,83,9,.11); border-color: rgba(180,83,9,.28); }
+.storage-warning { margin: 0 0 18px; padding: 14px 16px; border: 1px solid rgba(180,83,9,.35); border-radius: 12px; background: rgba(180,83,9,.09); color: var(--amber); font-size: .86rem; line-height: 1.5; }
+.storage-warning ul { margin: 6px 0 0 18px; padding: 0; }
+.storage-warning code { font-size: .82rem; }
 .pill.bad { color: var(--rose); background: rgba(185,28,28,.10); border-color: rgba(185,28,28,.24); }
 .pill.info { color: var(--sky); background: rgba(37,99,235,.09); border-color: rgba(37,99,235,.24); }
 [data-theme="dark"] .pill.good { background: rgba(134,239,172,.11); border-color: rgba(134,239,172,.26); }
@@ -1438,6 +1439,12 @@ tr:hover td { background: color-mix(in srgb, var(--elevated) 76%, transparent); 
         </form>
       </div>
     </header>
+    <?php if ($storageWarnings): ?>
+    <div class="storage-warning" role="alert">
+      <strong>Amaran storan:</strong> fail sulit hanya dilindungi oleh <code>.htaccess</code>. Jika server bukan Apache (contoh Nginx), fail ini boleh dimuat turun.
+      <ul><?php foreach ($storageWarnings as $warning): ?><li><?= htmlspecialchars($warning, ENT_QUOTES, 'UTF-8') ?></li><?php endforeach; ?></ul>
+    </div>
+    <?php endif; ?>
 
     <section class="dashboard-header">
       <div>

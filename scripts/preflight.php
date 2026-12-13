@@ -139,6 +139,23 @@ if ($fail === 0) {
     res('WARN', 'scanner.php', 'dilangkau — betulkan FAIL di atas dahulu');
 }
 
+// ---- 7. Storan sulit di luar web root -----------------------------
+echo $nl . "7. Storan sulit di luar web root" . $nl;
+if (function_exists('secscan_public_storage_warnings')) {
+    $storageWarnings = secscan_public_storage_warnings();
+    if ($storageWarnings === []) {
+        res('PASS', '.env dan data/DB di luar web root');
+    }
+    foreach ($storageWarnings as $warning) {
+        res('WARN', 'Hanya dilindungi .htaccess', $warning);
+    }
+} else {
+    res('WARN', 'Semakan storan', 'config.php lama — tiada secscan_public_storage_warnings()');
+}
+if (is_file($root . '/test.php')) {
+    res('FAIL', 'test.php', 'fail ujian dengan SSRF ada dalam web root — buang dari server');
+}
+
 // ---- Ringkasan ----------------------------------------------------
 echo $nl . "============================================================" . $nl;
 echo "  Keputusan: {$pass} PASS, {$warn} WARN, {$fail} FAIL" . $nl;

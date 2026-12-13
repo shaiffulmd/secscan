@@ -31,3 +31,6 @@ build/
 .DS_Store
 .idea/
 .vscode/
+
+# Files queued for manual deletion (never deploy)
+/_to_delete/

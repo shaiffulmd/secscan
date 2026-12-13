@@ -95,43 +95,36 @@ if ($requestMethod === 'POST' && strtolower($_SERVER['HTTP_X_REQUESTED_WITH'] ??
         exit;
     };
 
-    $enforceScanRateLimit = static function () use ($sendJson): void {
+    $enforceScanRateLimit = static function (string $hostname) use ($sendJson): void {
         $clientIp = secscan_client_ip();
-        if (secscan_is_owner_bypass_ip($clientIp)) {
-            header('X-RateLimit-Bypass: owner-ip');
-            header('X-RateLimit-Limit: bypass');
-            header('X-RateLimit-Remaining: bypass');
+        $quota = secscan_enforce_scan_quota($clientIp, $hostname);
+        secscan_send_quota_headers($quota);
+        if ($quota['ok']) {
             return;
         }
 
-        $rate = RateLimiter::consume(
-            'scan_v5',
-            $clientIp,
-            (int)secscan_config('scan_rate_limit'),
-            (int)secscan_config('scan_rate_window')
-        );
-
-        header('X-RateLimit-Limit: ' . $rate['limit']);
-        header('X-RateLimit-Remaining: ' . $rate['remaining']);
-        header('X-RateLimit-Reset: ' . $rate['reset']);
-
-        if (!empty($rate['storage_failed'])) {
+        if ($quota['status'] === 503) {
             $sendJson(['error' => 'Perkhidmatan rate limit tidak tersedia. Cuba semula kemudian.'], 503);
         }
 
-        if (!$rate['allowed']) {
-            header('Retry-After: ' . $rate['retry_after']);
-            $limit = (int)secscan_config('scan_rate_limit');
-            $window = (int)secscan_config('scan_rate_window');
-            $sendJson([
-                'error'       => "Had scan telah dicapai. Maksimum {$limit} scan sahaja bagi setiap IP dalam tempoh {$window} saat.",
-                'limit'       => $limit,
-                'window'      => $window,
-                'retry_after' => $rate['retry_after'],
-                'client_ip'   => $clientIp,
-            ], 429);
-        }
+        $limit = (int)$quota['limit'];
+        $window = (int)$quota['window'];
+        $minutes = max(1, (int)ceil($quota['retry_after'] / 60));
+        $sendJson([
+            'error'       => $quota['scope'] === 'target'
+                ? "Domain ini telah discan {$limit} kali dalam tempoh {$window} saat oleh pengguna SecScan. Cuba semula dalam {$minutes} minit."
+                : "Had scan telah dicapai. Maksimum {$limit} scan sahaja bagi setiap IP dalam tempoh {$window} saat.",
+            'scope'       => $quota['scope'],
+            'limit'       => $limit,
+            'window'      => $window,
+            'retry_after' => $quota['retry_after'],
+            'client_ip'   => $clientIp,
+        ], 429);
     };
+
+    if (secscan_is_cross_site_browser_request()) {
+        $sendJson(['error' => 'Request scan dari laman lain tidak dibenarkan.'], 403);
+    }
 
     $rawBody = secscan_read_request_body();
     if ($rawBody === null) {
@@ -150,7 +143,7 @@ if ($requestMethod === 'POST' && strtolower($_SERVER['HTTP_X_REQUESTED_WITH'] ??
     }
 
     // Kuota hanya dibakar selepas URL sah.
-    $enforceScanRateLimit();
+    $enforceScanRateLimit((string)$target['hostname']);
 
     try {
         // Authenticated scanning (opt-in via SECSCAN_ALLOW_AUTH_SCAN=1).

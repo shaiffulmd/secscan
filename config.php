@@ -154,9 +154,16 @@ function secscan_config(?string $key = null)
             // Owner/admin IP allowlist that may scan without consuming the public
             // per-IP scan quota. Comma-separated IPs or CIDR ranges.
             'owner_bypass_ips' => secscan_env('SECSCAN_OWNER_BYPASS_IPS', ''),
-            // Successful dashboard logins can grant a temporary scan-quota bypass
-            // for the admin's current IP. Default follows the dashboard session.
-            'owner_bypass_ttl' => max(60, (int)secscan_env('SECSCAN_OWNER_BYPASS_TTL', '3600')),
+            // A logged-in dashboard session (secscan_dash cookie) also bypasses
+            // the public quota. This is bound to the browser session, not to an
+            // IP, so people sharing the admin's NAT/CGNAT address get nothing.
+            // IPv6 clients are rate-limited per network prefix, not per /128.
+            'rate_limit_ipv6_prefix' => max(32, min(128, (int)secscan_env('SECSCAN_RATE_LIMIT_IPV6_PREFIX', '64'))),
+            // Per-target cap: how often any number of users may scan the same
+            // hostname. Stops SecScan being used to repeatedly probe one
+            // third-party site. 0 disables the cap.
+            'target_rate_limit' => max(0, (int)secscan_env('SECSCAN_TARGET_RATE_LIMIT', '20')),
+            'target_rate_window' => max(60, (int)secscan_env('SECSCAN_TARGET_RATE_WINDOW', '3600')),
             'api_rate_limit' => (int)secscan_env('SECSCAN_API_RATE_LIMIT', '5'),
             'api_rate_window' => (int)secscan_env('SECSCAN_API_RATE_WINDOW', '60'),
             'max_url_length' => (int)secscan_env('SECSCAN_MAX_URL_LENGTH', '2048'),
@@ -387,206 +394,209 @@ function secscan_ip_in_ranges(string $ip, string $ranges): bool
     return false;
 }
 
+const SECSCAN_DASH_SESSION_NAME = 'secscan_dash';
+const SECSCAN_DASH_SESSION_TIMEOUT = 3600;
+
+/**
+ * Explicitly configured owner/admin networks (SECSCAN_OWNER_BYPASS_IPS).
+ */
 function secscan_is_owner_bypass_ip(string $ip): bool
 {
-    if (secscan_ip_in_ranges($ip, (string)secscan_config('owner_bypass_ips'))) {
+    return secscan_ip_in_ranges($ip, (string)secscan_config('owner_bypass_ips'));
+}
+
+/**
+ * True when the request carries a live, authenticated dashboard session.
+ * The session is opened read-only and closed immediately, so it never
+ * blocks concurrent requests and never changes the stored session.
+ */
+function secscan_has_owner_session(): bool
+{
+    $sid = $_COOKIE[SECSCAN_DASH_SESSION_NAME] ?? null;
+    if (!is_string($sid) || !preg_match('/^[A-Za-z0-9,-]{22,256}$/', $sid)) {
+        return false;
+    }
+
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        $data = $_SESSION;
+    } else {
+        if (session_status() === PHP_SESSION_DISABLED || headers_sent()) {
+            return false;
+        }
+        ini_set('session.use_strict_mode', '1');
+        ini_set('session.use_only_cookies', '1');
+        session_cache_limiter('');
+        session_name(SECSCAN_DASH_SESSION_NAME);
+        session_set_cookie_params([
+            'lifetime' => 0,
+            'path'     => '/',
+            'secure'   => secscan_is_https(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+        if (!@session_start(['read_and_close' => true])) {
+            return false;
+        }
+        $data = is_array($_SESSION ?? null) ? $_SESSION : [];
+        $_SESSION = [];
+    }
+
+    return ($data['auth'] ?? false) === true
+        && isset($data['last_active'])
+        && (time() - (int)$data['last_active']) <= SECSCAN_DASH_SESSION_TIMEOUT;
+}
+
+/**
+ * Owner bypass for the public scan quota: a configured owner network or a
+ * logged-in dashboard session in this browser.
+ */
+function secscan_is_owner_request(string $clientIp): bool
+{
+    return secscan_is_owner_bypass_ip($clientIp) || secscan_has_owner_session();
+}
+
+/**
+ * Reject browser requests that another site initiated (login CSRF-style
+ * abuse such as <img src="/api.php?url=..."> burning visitors' quota and
+ * attributing scans to their IP). Non-browser clients (curl, scripts) send
+ * neither Sec-Fetch-Site nor Origin and are unaffected.
+ */
+function secscan_is_cross_site_browser_request(): bool
+{
+    $site = strtolower(trim((string)($_SERVER['HTTP_SEC_FETCH_SITE'] ?? '')));
+    if ($site !== '' && !in_array($site, ['same-origin', 'none'], true)) {
         return true;
     }
 
-    $entries = secscan_auto_owner_bypass_entries();
-    return isset($entries[$ip]) && (int)$entries[$ip] >= time();
+    // Fallback for browsers without Fetch Metadata. Compare hostnames only so
+    // a proxy that hides the HTTPS scheme cannot cause false rejections.
+    $origin = trim((string)($_SERVER['HTTP_ORIGIN'] ?? ''));
+    if ($origin !== '') {
+        $originHost = strtolower((string)parse_url($origin, PHP_URL_HOST));
+        $requestHost = strtolower((string)parse_url(secscan_request_origin(), PHP_URL_HOST));
+        if ($originHost === '' || $originHost !== $requestHost) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
-function secscan_owner_bypass_file(): string
+/**
+ * Apply the scan quotas shared by index.php and api.php.
+ *
+ * Order: owner bypass -> per-target cap (checked without spending) ->
+ * per-client quota (spent) -> per-target cap (spent). The read-only target
+ * check means a client never loses quota for a target that is already
+ * capped. Requires src/RateLimiter.php to be loaded.
+ *
+ * @return array{ok:bool,status:int,scope:string,bypass:bool,limit:int|string,remaining:int|string,reset:int,retry_after:int,window:int}
+ */
+function secscan_enforce_scan_quota(string $clientIp, string $hostname): array
 {
+    $scanLimit = (int)secscan_config('scan_rate_limit');
+    $scanWindow = (int)secscan_config('scan_rate_window');
+    $result = static fn(bool $ok, int $status, string $scope, array $rate, int $window, bool $bypass = false): array => [
+        'ok' => $ok,
+        'status' => $status,
+        'scope' => $scope,
+        'bypass' => $bypass,
+        'limit' => $rate['limit'] ?? 'bypass',
+        'remaining' => $rate['remaining'] ?? 'bypass',
+        'reset' => (int)($rate['reset'] ?? time()),
+        'retry_after' => (int)($rate['retry_after'] ?? 0),
+        'window' => $window,
+    ];
+
+    if (secscan_is_owner_request($clientIp)) {
+        return $result(true, 200, 'owner', [], 0, true);
+    }
+
+    $targetLimit = (int)secscan_config('target_rate_limit');
+    $targetWindow = (int)secscan_config('target_rate_window');
+    $targetKey = secscan_target_rate_key($hostname);
+    if ($targetLimit > 0 && $targetKey !== '') {
+        $peek = RateLimiter::peek('target_v1', $targetKey, $targetLimit, $targetWindow);
+        if (!empty($peek['storage_failed'])) return $result(false, 503, 'storage', $peek, $targetWindow);
+        if (!$peek['allowed']) return $result(false, 429, 'target', $peek, $targetWindow);
+    }
+
+    $rate = RateLimiter::consume('scan_v5', $clientIp, $scanLimit, $scanWindow);
+    if (!empty($rate['storage_failed'])) return $result(false, 503, 'storage', $rate, $scanWindow);
+    if (!$rate['allowed']) return $result(false, 429, 'client', $rate, $scanWindow);
+
+    if ($targetLimit > 0 && $targetKey !== '') {
+        $targetRate = RateLimiter::consume('target_v1', $targetKey, $targetLimit, $targetWindow);
+        if (!empty($targetRate['storage_failed'])) return $result(false, 503, 'storage', $targetRate, $targetWindow);
+        if (!$targetRate['allowed']) return $result(false, 429, 'target', $targetRate, $targetWindow);
+    }
+
+    return $result(true, 200, 'client', $rate, $scanWindow);
+}
+
+/**
+ * Emit X-RateLimit-* headers for a secscan_enforce_scan_quota() result.
+ */
+function secscan_send_quota_headers(array $quota): void
+{
+    if (headers_sent()) return;
+    if (!empty($quota['bypass'])) {
+        header('X-RateLimit-Bypass: owner');
+        header('X-RateLimit-Limit: bypass');
+        header('X-RateLimit-Remaining: bypass');
+        return;
+    }
+    header('X-RateLimit-Limit: ' . $quota['limit']);
+    header('X-RateLimit-Remaining: ' . $quota['remaining']);
+    header('X-RateLimit-Reset: ' . $quota['reset']);
+    if (empty($quota['ok']) && (int)$quota['retry_after'] > 0) {
+        header('Retry-After: ' . (int)$quota['retry_after']);
+    }
+}
+
+/**
+ * Hostname key for the per-target scan cap ("www." folded into the apex).
+ */
+function secscan_target_rate_key(string $hostname): string
+{
+    $host = strtolower(rtrim(trim($hostname, '[]'), '.'));
+    return str_starts_with($host, 'www.') ? substr($host, 4) : $host;
+}
+
+/**
+ * Is $path inside the public web root (this directory)? Used to warn when
+ * secrets or the database rely on .htaccess alone for protection.
+ */
+function secscan_path_is_public(string $path): bool
+{
+    $root = realpath(__DIR__);
+    $real = realpath($path);
+    if ($root === false || $real === false) {
+        return false;
+    }
+    return $real === $root || str_starts_with($real, rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR);
+}
+
+/**
+ * Storage locations that are only protected by .htaccess. Empty = safe.
+ *
+ * @return array<int,string>
+ */
+function secscan_public_storage_warnings(): array
+{
+    $warnings = [];
+    if (is_file(__DIR__ . '/.env')) {
+        $warnings[] = '.env berada dalam web root — alihkan ke ' . dirname(__DIR__) . '/.env';
+    }
     $dataDir = (string)secscan_config('data_dir');
-    if ($dataDir === '') {
-        return '';
+    if ($dataDir !== '' && secscan_path_is_public($dataDir)) {
+        $warnings[] = 'SECSCAN_DATA_DIR berada dalam web root — set ke folder di luar web root';
     }
-    if (!is_dir($dataDir) && !@mkdir($dataDir, 0750, true) && !is_dir($dataDir)) {
-        return '';
+    $db = (string)secscan_config('database_path');
+    if ($db !== '' && is_file($db) && secscan_path_is_public($db) && !secscan_path_is_public($dataDir)) {
+        $warnings[] = 'SECSCAN_DB_PATH berada dalam web root — set ke folder di luar web root';
     }
-    if (!is_writable($dataDir)) {
-        return '';
-    }
-    return rtrim($dataDir, '/\\') . '/owner_bypass_ips.json';
-}
-
-function secscan_auto_owner_bypass_entries(): array
-{
-    $file = secscan_owner_bypass_file();
-    if ($file === '') {
-        return [];
-    }
-
-    $fp = @fopen($file, 'c+');
-    if (!$fp) {
-        return [];
-    }
-    @chmod($file, 0600);
-
-    if (!flock($fp, LOCK_EX)) {
-        fclose($fp);
-        return [];
-    }
-    if (!rewind($fp)) {
-        flock($fp, LOCK_UN);
-        fclose($fp);
-        return [];
-    }
-    $raw = stream_get_contents($fp);
-    if ($raw === false) {
-        flock($fp, LOCK_UN);
-        fclose($fp);
-        return [];
-    }
-    $entries = [];
-    if ($raw !== '') {
-        $decoded = json_decode($raw, true);
-        if (!is_array($decoded) || json_last_error() !== JSON_ERROR_NONE) {
-            flock($fp, LOCK_UN);
-            fclose($fp);
-            return [];
-        }
-        $entries = $decoded;
-    }
-    $now = time();
-    $clean = [];
-    foreach ($entries as $ip => $expires) {
-        if (filter_var((string)$ip, FILTER_VALIDATE_IP) && (int)$expires >= $now) {
-            $clean[(string)$ip] = (int)$expires;
-        }
-    }
-    if ($clean !== $entries) {
-        $payload = json_encode($clean, JSON_UNESCAPED_SLASHES);
-        if (is_string($payload) && ftruncate($fp, 0) && rewind($fp)) {
-            $written = fwrite($fp, $payload);
-            if ($written === strlen($payload)) {
-                fflush($fp);
-            }
-        }
-    }
-    flock($fp, LOCK_UN);
-    fclose($fp);
-
-    return $clean;
-}
-
-function secscan_remember_owner_bypass_ip(string $ip, ?int $ttl = null): bool
-{
-    if (!filter_var($ip, FILTER_VALIDATE_IP)) {
-        return false;
-    }
-    $file = secscan_owner_bypass_file();
-    if ($file === '') {
-        return false;
-    }
-
-    $ttl = $ttl ?? (int)secscan_config('owner_bypass_ttl');
-    $expires = time() + max(60, $ttl);
-
-    $fp = @fopen($file, 'c+');
-    if (!$fp) {
-        return false;
-    }
-    @chmod($file, 0600);
-
-    if (!flock($fp, LOCK_EX)) {
-        fclose($fp);
-        return false;
-    }
-    if (!rewind($fp)) {
-        flock($fp, LOCK_UN);
-        fclose($fp);
-        return false;
-    }
-    $raw = stream_get_contents($fp);
-    if ($raw === false) {
-        flock($fp, LOCK_UN);
-        fclose($fp);
-        return false;
-    }
-    $entries = [];
-    if ($raw !== '') {
-        $decoded = json_decode($raw, true);
-        if (!is_array($decoded) || json_last_error() !== JSON_ERROR_NONE) {
-            flock($fp, LOCK_UN);
-            fclose($fp);
-            return false;
-        }
-        $entries = $decoded;
-    }
-    $now = time();
-    $clean = [];
-    foreach ($entries as $entryIp => $entryExpires) {
-        if (filter_var((string)$entryIp, FILTER_VALIDATE_IP) && (int)$entryExpires >= $now) {
-            $clean[(string)$entryIp] = (int)$entryExpires;
-        }
-    }
-    $clean[$ip] = $expires;
-    $payload = json_encode($clean, JSON_UNESCAPED_SLASHES);
-    $persisted = is_string($payload)
-        && ftruncate($fp, 0)
-        && rewind($fp)
-        && fwrite($fp, $payload) === strlen($payload)
-        && fflush($fp);
-    flock($fp, LOCK_UN);
-    fclose($fp);
-
-    return $persisted;
-}
-
-function secscan_forget_owner_bypass_ip(string $ip): void
-{
-    if (!filter_var($ip, FILTER_VALIDATE_IP)) {
-        return;
-    }
-    $file = secscan_owner_bypass_file();
-    if ($file === '' || !is_file($file)) {
-        return;
-    }
-
-    $fp = @fopen($file, 'c+');
-    if (!$fp) {
-        return;
-    }
-    @chmod($file, 0600);
-
-    if (!flock($fp, LOCK_EX)) {
-        fclose($fp);
-        return;
-    }
-    if (!rewind($fp)) {
-        flock($fp, LOCK_UN);
-        fclose($fp);
-        return;
-    }
-    $raw = stream_get_contents($fp);
-    if ($raw === false) {
-        flock($fp, LOCK_UN);
-        fclose($fp);
-        return;
-    }
-    $entries = [];
-    if ($raw !== '') {
-        $decoded = json_decode($raw, true);
-        if (!is_array($decoded) || json_last_error() !== JSON_ERROR_NONE) {
-            flock($fp, LOCK_UN);
-            fclose($fp);
-            return;
-        }
-        $entries = $decoded;
-    }
-    unset($entries[$ip]);
-    $payload = json_encode($entries, JSON_UNESCAPED_SLASHES);
-    if (is_string($payload) && ftruncate($fp, 0) && rewind($fp)) {
-        $written = fwrite($fp, $payload);
-        if ($written === strlen($payload)) {
-            fflush($fp);
-        }
-    }
-    flock($fp, LOCK_UN);
-    fclose($fp);
+    return $warnings;
 }
 
 /**

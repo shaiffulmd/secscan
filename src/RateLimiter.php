@@ -25,8 +25,55 @@ class RateLimiter
         return null;
     }
 
-    public static function consume(string $bucket, string $key, int $limit, int $window): array
+    /**
+     * Normalise a client key before it becomes a rate-limit bucket entry.
+     *
+     * IPv6 clients usually control a whole /64 (2^64 addresses), so keying on
+     * the full /128 lets one host rotate addresses to bypass the quota and to
+     * flood the key table. IPv6 keys are therefore collapsed to their network
+     * prefix (default /64, SECSCAN_RATE_LIMIT_IPV6_PREFIX). IPv4-mapped IPv6
+     * is unwrapped to plain IPv4. Non-IP keys (e.g. target hostnames) are
+     * lower-cased and passed through unchanged otherwise.
+     */
+    public static function normalizeKey(string $key): string
     {
+        $key = trim($key);
+        $bin = filter_var($key, FILTER_VALIDATE_IP) ? @inet_pton($key) : false;
+        if ($bin === false) {
+            return strtolower($key);
+        }
+        if (strlen($bin) === 4) {
+            return $key;
+        }
+        if (strncmp($bin, str_repeat("\0", 10) . "\xff\xff", 12) === 0) {
+            return (string)inet_ntop(substr($bin, 12));
+        }
+
+        $prefix = function_exists('secscan_config') ? (int)secscan_config('rate_limit_ipv6_prefix') : 64;
+        $prefix = max(32, min(128, $prefix ?: 64));
+        $fullBytes = intdiv($prefix, 8);
+        $bits = $prefix % 8;
+        $masked = substr($bin, 0, $fullBytes);
+        if ($bits > 0) {
+            $masked .= chr(ord($bin[$fullBytes]) & ((0xFF << (8 - $bits)) & 0xFF));
+        }
+        $masked = str_pad($masked, 16, "\0");
+
+        return inet_ntop($masked) . '/' . $prefix;
+    }
+
+    /**
+     * Read-only check: would consume() allow this hit right now? Records
+     * nothing. Lets callers verify several buckets before spending any quota.
+     */
+    public static function peek(string $bucket, string $key, int $limit, int $window): array
+    {
+        return self::consume($bucket, $key, $limit, $window, false);
+    }
+
+    public static function consume(string $bucket, string $key, int $limit, int $window, bool $record = true): array
+    {
+        $key = self::normalizeKey($key);
         $now = time();
         if ($limit < 1 || $window < 1) {
             error_log('[SecScan] Invalid rate-limit configuration.');
@@ -102,21 +149,40 @@ class RateLimiter
         }
 
         $maxKeys = function_exists('secscan_config') ? (int)secscan_config('rate_limit_max_keys') : 10000;
-        if (!isset($rates[$key]) && count($rates) >= max(100, $maxKeys)) {
-            // Persist expired-key cleanup before failing. Otherwise a full file
-            // could remain permanently full after its entries have expired.
-            if (!self::persist($fp, $rates)) {
-                error_log('[SecScan] Rate-limit cleanup could not be persisted: ' . $file);
+        $maxKeys = max(100, $maxKeys);
+        if ($record && !isset($rates[$key]) && count($rates) >= $maxKeys) {
+            // Previously a full table failed closed for *every* new client, so
+            // one actor with many addresses could deny service to everyone for
+            // a whole window. Evict the least-recently-active keys instead; the
+            // worst case is that a long-idle client gets a fresh quota.
+            $lastSeen = [];
+            foreach ($rates as $rateKey => $timestamps) {
+                $lastSeen[$rateKey] = (int)max($timestamps);
             }
-            self::closeLockedFile($fp);
-            error_log('[SecScan] Rate-limit key capacity reached.');
-            return self::failure($limit, $window, $now);
+            asort($lastSeen, SORT_NUMERIC);
+            $evict = count($rates) - $maxKeys + 1;
+            foreach (array_slice(array_keys($lastSeen), 0, $evict) as $rateKey) {
+                unset($rates[$rateKey]);
+            }
+            error_log('[SecScan] Rate-limit key capacity reached; evicted ' . $evict . ' least-recent key(s) from ' . $safeBucket . '.');
         }
 
         $currentHits = isset($rates[$key]) && is_array($rates[$key]) ? count($rates[$key]) : 0;
         $allowed = $currentHits < $limit;
         $oldestHit = $rates[$key][0] ?? $now;
         $retryAfter = max(1, ((int)$oldestHit + $window) - $now);
+
+        if ($allowed && !$record) {
+            self::closeLockedFile($fp);
+            return [
+                'allowed' => true,
+                'limit' => $limit,
+                'remaining' => max(0, $limit - $currentHits),
+                'retry_after' => 0,
+                'reset' => $now,
+                'storage_failed' => false,
+            ];
+        }
 
         if ($allowed) {
             $rates[$key][] = $now;
